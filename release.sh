@@ -56,11 +56,13 @@ resolve_webdav_url() {
   fi
 }
 
-# 并发异步上传单个文件到 WebDAV 并记录测速指标
+# 并发异步上传单个文件到 WebDAV 并记录测速指标与任务归属
 upload_to_webdav_async() {
   local local_file="$1"
   local raw_dir="$2"
   local target_file="$3"
+  local owner_task="${4:-system}"
+  local sha_key="${5:-}"
 
   if [[ ! -f "$local_file" ]]; then
     return 0
@@ -75,7 +77,11 @@ upload_to_webdav_async() {
     file_size=$(du -h "$local_file" 2>/dev/null | cut -f1 || echo "0B")
 
     result=$(curl -s -f \
+      --http1.1 \
+      --retry 3 \
+      --retry-delay 5 \
       --connect-timeout 15 \
+      --max-time 300 \
       -u "${WEBDAV_USER}:${WEBDAV_PASS}" \
       -T "${local_file}" \
       "${target_url}" \
@@ -86,7 +92,7 @@ upload_to_webdav_async() {
     speed_mb=$(awk "BEGIN {printf \"%.2f\", ${speed_bytes:-0}/1024/1024}")
 
     local log_id="${RANDOM}_$(date +%s%N)"
-    echo "${file_name}|${file_size}|${time_total}|${speed_mb}|${status}|${raw_dir}" > "dist/.webdav_reports/${log_id}.log"
+    echo "${file_name}|${file_size}|${time_total}|${speed_mb}|${status}|${raw_dir}|${owner_task}|${sha_key}" > "dist/.webdav_reports/${log_id}.log"
   ) &
 
   while (( $(jobs -r -p | wc -l) >= MAX_WEBDAV_JOBS )); do
@@ -116,7 +122,7 @@ print_webdav_summary() {
     [[ -f "$r" ]] || continue
     local line
     line=$(cat "$r")
-    IFS='|' read -r fname fsize ftime fspeed fstatus fdir <<< "$line"
+    IFS='|' read -r fname fsize ftime fspeed fstatus fdir _ _ <<< "$line"
 
     local status_display="[成功]"
     if [[ "$fstatus" == "SUCCESS" ]]; then
@@ -139,6 +145,28 @@ print_webdav_summary() {
   if (( fail_count > 0 )); then
     WEBDAV_FAILED=true
   fi
+}
+
+# 检查指定任务（或特定 sha_key）在 WebDAV 传输中是否存在失败记录
+has_webdav_failure_for() {
+  local check_task="$1"
+  local check_key="${2:-}"
+
+  for r in dist/.webdav_reports/*.log; do
+    [[ -f "$r" ]] || continue
+    local line
+    line=$(cat "$r")
+    IFS='|' read -r _ _ _ _ fstatus _ ftask fkey <<< "$line"
+
+    if [[ "$fstatus" == "FAILED" ]]; then
+      if [[ -n "$check_key" && "$fkey" == "$check_key" ]]; then
+        return 0
+      elif [[ -z "$check_key" && "$ftask" == "$check_task" ]]; then
+        return 0
+      fi
+    fi
+  done
+  return 1
 }
 
 # 将任务中的文件排队加入 WebDAV 并发上传池（严格按 SHA256 变动推送）
@@ -174,7 +202,7 @@ queue_task_webdav_uploads() {
           local bname
           bname=$(basename "$rf")
           if [[ -f "dist/.rules_changed/${bname}" || "$FORCE_UPDATE" == "true" ]]; then
-            upload_to_webdav_async "$rf" "$dir" "$bname"
+            upload_to_webdav_async "$rf" "$dir" "$bname" "rules" "$bname"
           fi
         done
       elif [[ "$file" == "*.txt" || "$file" == "*" ]]; then
@@ -183,32 +211,32 @@ queue_task_webdav_uploads() {
           local bname
           bname=$(basename "$rf")
           if [[ -f "dist/.rules_changed/${bname}" || "$FORCE_UPDATE" == "true" ]]; then
-            upload_to_webdav_async "$rf" "$dir" "$bname"
+            upload_to_webdav_async "$rf" "$dir" "$bname" "rules" "$bname"
           fi
         done
       else
         if [[ -f "dist/.rules_changed/${file}" || "$FORCE_UPDATE" == "true" ]]; then
-          upload_to_webdav_async "dist/rules/${file}" "$dir" "$file"
+          upload_to_webdav_async "dist/rules/${file}" "$dir" "$file" "rules" "$file"
         fi
       fi
     elif [[ "$task" == "eooce" ]]; then
-      if [[ -f "dist/.sha256_updates/eooce_${arch}_${file}" || "$FORCE_UPDATE" == "true" ]]; then
-        upload_to_webdav_async "dist/${arch}/${file}" "$dir" "$file"
+      local skey="eooce_${arch}_${file}"
+      if [[ -f "dist/.sha256_updates/${skey}" || "$FORCE_UPDATE" == "true" ]]; then
+        upload_to_webdav_async "dist/${arch}/${file}" "$dir" "$file" "eooce" "$skey"
       fi
     else
-      # 兼容 release.json 中将 aria2 目标文件名设为 aria2c.new（构建产物名仍为 aria2c）
       local local_src="dist/${arch}/${file}"
       if [[ ! -f "$local_src" && "$task" == "aria2" && -f "dist/${arch}/aria2c" ]]; then
         local_src="dist/${arch}/aria2c"
       fi
-      upload_to_webdav_async "$local_src" "$dir" "$file"
+      upload_to_webdav_async "$local_src" "$dir" "$file" "$task" ""
     fi
   done
 }
 
 # ==================== 联动 Nginx Lua 接口处理受影响的服务 ====================
 trigger_nginx_restarts() {
-  if [[ "$WEBDAV_ENABLED" != "true" || "$WEBDAV_FAILED" == "true" || ! -f "$LOCAL_CONFIG" ]]; then
+  if [[ "$WEBDAV_ENABLED" != "true" || ! -f "$LOCAL_CONFIG" ]]; then
     return 0
   fi
 
@@ -225,7 +253,7 @@ trigger_nginx_restarts() {
     return 0
   fi
 
-  # 建立“更新任务 -> 需重启/重载/触发任务”精准映射
+  # 建立“已成功上传的更新任务 -> 需重启/重载/触发任务”精准映射
   declare -A svcs_to_restart
   svcs_to_restart["__init__"]=1
   unset 'svcs_to_restart["__init__"]'
@@ -234,22 +262,25 @@ trigger_nginx_restarts() {
     [[ -f "$vf" ]] || continue
     local tname
     tname=$(basename "$vf")
+
     case "$tname" in
-      xray)     svcs_to_restart["xray"]=1 ;;
-      mosdns5)  svcs_to_restart["mosdns5"]=1 ;;
-      openlist) svcs_to_restart["openlist"]=1 ;;
-      argo)     svcs_to_restart["argo"]=1 ;;
-      aria2)    svcs_to_restart["aria2"]=1 ;;
-      arcaea)   svcs_to_restart["arcaea"]=1 ;;
+      xray|mosdns5|openlist|argo|aria2)
+        # 仅当该任务在 WebDAV 没有失败文件时才触发重启
+        if ! has_webdav_failure_for "$tname" ""; then
+          svcs_to_restart["$tname"]=1
+        fi
+        ;;
+      arcaea)
+        svcs_to_restart["arcaea"]=1
+        ;;
       rules)
-        # 按实际变动的规则类型精准触发对应服务
         if compgen -G "dist/.rules_changed/*_list.txt" >/dev/null; then
           svcs_to_restart["mosdns5"]=1
         fi
         if compgen -G "dist/.rules_changed/*.dat" >/dev/null; then
           svcs_to_restart["xray"]=1
         fi
-        if [[ -f "dist/.rules_changed/tracker" ]]; then
+        if [[ -f "dist/.rules_changed/tracker" ]] && ! has_webdav_failure_for "rules" "tracker"; then
           svcs_to_restart["aria2"]=1
         fi
         ;;
@@ -296,7 +327,7 @@ init_release_json() {
     webdav_config_url=$(resolve_webdav_url "$WEBDAV_DIR" "$WEBDAV_FILE")
     echo "==> 正在从 WebDAV 获取主配置文件: ${webdav_config_url}"
 
-    if curl -fsSL --connect-timeout 15 -u "${WEBDAV_USER}:${WEBDAV_PASS}" "${webdav_config_url}" -o "$LOCAL_CONFIG" 2>/dev/null; then
+    if curl -fsSL --http1.1 --connect-timeout 15 -u "${WEBDAV_USER}:${WEBDAV_PASS}" "${webdav_config_url}" -o "$LOCAL_CONFIG" 2>/dev/null; then
       if jq empty "$LOCAL_CONFIG" >/dev/null 2>&1; then
         echo "==> 成功从 NAS 加载 release.json (包含 tasks, version 与 sha256)"
         loaded=true
@@ -331,33 +362,47 @@ sync_release_json() {
     return
   fi
 
-  # 1. 汇总所有更新任务计数与版本号（含 arcaea）
+  local committed_items=0
+
+  # 1. 仅提交 WebDAV 上传成功的版本号更新（失败的保留旧版本以便下次补传）
   for vf in dist/.versions/*; do
     [[ -f "$vf" ]] || continue
     local tname
     tname=$(basename "$vf")
-    UPDATED_COUNT=$((UPDATED_COUNT + 1))
 
     if [[ "$tname" != "rules" && "$tname" != "eooce" ]]; then
+      if has_webdav_failure_for "$tname" ""; then
+        echo "⚠️ [部分跳过] ${tname} 因 NAS WebDAV 上传失败，暂不更新其 version 字段（下次自动补传）"
+        continue
+      fi
       local nver
       nver=$(cat "$vf")
       local tmp
       tmp=$(jq --arg k "$tname" --arg v "$nver" '.version[$k] = $v' "$LOCAL_CONFIG")
       echo "$tmp" > "$LOCAL_CONFIG"
+      UPDATED_COUNT=$((UPDATED_COUNT + 1))
+      committed_items=$((committed_items + 1))
     fi
   done
 
-  # 2. 汇总所有无版本号文件的哈希更新 (.sha256)
+  # 2. 仅提交 WebDAV 上传成功的哈希更新 (.sha256)
   if [[ -d dist/.sha256_updates ]]; then
     for sf in dist/.sha256_updates/*; do
       [[ -f "$sf" ]] || continue
       local key
       key=$(basename "$sf")
+
+      if has_webdav_failure_for "" "$key"; then
+        echo "⚠️ [部分跳过] ${key} 因 NAS WebDAV 上传失败，暂不更新其 sha256 字段（下次自动补传）"
+        continue
+      fi
+
       local hval
       hval=$(cat "$sf")
       local tmp
       tmp=$(jq --arg k "$key" --arg h "$hval" '.sha256[$k] = $h' "$LOCAL_CONFIG")
       echo "$tmp" > "$LOCAL_CONFIG"
+      committed_items=$((committed_items + 1))
     done
   fi
 
@@ -368,23 +413,18 @@ sync_release_json() {
   jq '{version: .version, sha256_tracked_files: (.sha256 | length)}' "$LOCAL_CONFIG" || cat "$LOCAL_CONFIG"
   echo "=========================================="
 
-  # 若 WebDAV 推送存在失败文件，阻止覆盖云端 release.json 以便下次补传
-  if [[ "$WEBDAV_FAILED" == "true" ]]; then
-    echo "⚠️ [中断回写] 检测到 NAS WebDAV 有部分文件推送失败，已跳过更新 release.json，下次运行时将自动补传！" >&2
-    return 1
-  fi
-
-  if [[ "$UPDATED_COUNT" -gt 0 || "$FORCE_UPDATE" == "true" ]]; then
+  # 只要有任意一项成功提交，即同步回写 release.json（仅保留成功项，失败项留待下次补传）
+  if [[ "$committed_items" -gt 0 || "$FORCE_UPDATE" == "true" ]]; then
     if [[ "$WEBDAV_ENABLED" == "true" ]]; then
-      echo "==> 正在回写 release.json 到 NAS WebDAV..."
-      upload_to_webdav_async "$LOCAL_CONFIG" "$WEBDAV_DIR" "$WEBDAV_FILE"
+      echo "==> 正在回写 release.json 到 NAS WebDAV (已提交 ${committed_items} 项成功更新)..."
+      upload_to_webdav_async "$LOCAL_CONFIG" "$WEBDAV_DIR" "$WEBDAV_FILE" "system" ""
       wait
     fi
 
     echo "==> 正在备份 release.json 到 GitHub Release (linux-amd64)..."
     gh_upload_with_retry "linux-amd64" "$LOCAL_CONFIG" || true
   else
-    echo "==> 本次全部组件无更新，无需回写 release.json"
+    echo "==> 本次无新增成功同步项，无需回写 release.json"
   fi
 }
 
