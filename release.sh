@@ -170,9 +170,21 @@ has_webdav_failure_for() {
 }
 
 # 将任务中的文件排队加入 WebDAV 并发上传池（严格按 SHA256 变动推送）
+is_nas_pull_task() {
+  case "$1" in
+    xray|mosdns5|openlist|argo|aria2) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 queue_task_webdav_uploads() {
   local task="$1"
   if [[ "$WEBDAV_ENABLED" != "true" || ! -f "$LOCAL_CONFIG" ]]; then
+    return 0
+  fi
+
+  if is_nas_pull_task "$task"; then
+    echo "==> [跳过 WebDAV] ${task} 将由 NAS 本地 aria2c 从 GitHub Release 拉取"
     return 0
   fi
 
@@ -371,12 +383,20 @@ sync_release_json() {
     tname=$(basename "$vf")
 
     if [[ "$tname" != "rules" && "$tname" != "eooce" ]]; then
+      local nver
+      nver=$(cat "$vf")
+      if is_nas_pull_task "$tname"; then
+        local tmp
+        tmp=$(jq --arg k "$tname" --arg v "$nver" '.pending[$k] = $v' "$LOCAL_CONFIG")
+        echo "$tmp" > "$LOCAL_CONFIG"
+        committed_items=$((committed_items + 1))
+        continue
+      fi
+
       if has_webdav_failure_for "$tname" ""; then
         echo "⚠️ [部分跳过] ${tname} 因 NAS WebDAV 上传失败，暂不更新其 version 字段（下次自动补传）"
         continue
       fi
-      local nver
-      nver=$(cat "$vf")
       local tmp
       tmp=$(jq --arg k "$tname" --arg v "$nver" '.version[$k] = $v' "$LOCAL_CONFIG")
       echo "$tmp" > "$LOCAL_CONFIG"
@@ -404,6 +424,12 @@ sync_release_json() {
       echo "$tmp" > "$LOCAL_CONFIG"
       committed_items=$((committed_items + 1))
     done
+  fi
+
+  if [[ -n "${GITHUB_REPOSITORY:-}" ]]; then
+    local tmp_repo
+    tmp_repo=$(jq --arg r "$GITHUB_REPOSITORY" '.github_repo = $r' "$LOCAL_CONFIG")
+    echo "$tmp_repo" > "$LOCAL_CONFIG"
   fi
 
   local formatted
