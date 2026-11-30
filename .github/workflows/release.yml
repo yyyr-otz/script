@@ -1,5 +1,5 @@
 name: 定时任务
-run-name: 行定时任务
+run-name: 定时任务
 
 on:
   workflow_dispatch:
