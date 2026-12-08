@@ -105,10 +105,11 @@ jobs:
         if: github.event.inputs.seed_public_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           if [ -n "$(ls -A kv_snapshot/public 2>/dev/null)" ]; then
-            if ! gh release view subhub-data >/dev/null 2>&1; then
-              gh release create subhub-data --title "SubHub Data Pool" --notes "Initial CIDR & SSTP snapshot from KV"
+            if ! gh release view subhub-data -R "$GH_REPO" >/dev/null 2>&1; then
+              gh release create subhub-data -R "$GH_REPO" --target "${{ github.ref_name }}" --title "SubHub Data Pool" --notes "Initial CIDR & SSTP snapshot from KV"
             fi
-            gh release upload subhub-data kv_snapshot/public/* --clobber
+            gh release upload subhub-data kv_snapshot/public/* -R "$GH_REPO" --clobber
           fi
