@@ -1,0 +1,114 @@
+name: SubHub KV Init Backup
+
+on:
+  workflow_dispatch:
+    inputs:
+      seed_public_release:
+        description: "Also seed public subhub-data Release with non-sensitive CIDR/SSTP pools"
+        required: false
+        default: "true"
+
+permissions:
+  contents: write
+
+jobs:
+  init-backup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Export current Cloudflare KV snapshot
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+        run: |
+          mkdir -p kv_snapshot/public
+          node - << 'EOF'
+          import crypto from 'node:crypto';
+          import fs from 'node:fs';
+
+          const acc = process.env.CF_ACCOUNT_ID;
+          const ns = process.env.CF_KV_NAMESPACE_ID;
+          const tok = process.env.CF_API_TOKEN;
+          if (!acc || !ns || !tok) throw new Error('Missing CF_ACCOUNT_ID / CF_KV_NAMESPACE_ID / CF_API_TOKEN');
+
+          const base = `https://api.cloudflare.com/client/v4/accounts/${acc}/storage/kv/namespaces/${ns}`;
+          const headers = { Authorization: `Bearer ${tok}` };
+
+          const keys = [];
+          let cursor = '';
+          do {
+            const u = new URL(`${base}/keys`);
+            if (cursor) u.searchParams.set('cursor', cursor);
+            const r = await fetch(u, { headers });
+            if (!r.ok) throw new Error(`LIST failed: HTTP ${r.status}`);
+            const j = await r.json();
+            for (const k of j.result || []) if (k?.name) keys.push(k.name);
+            cursor = j.result_info?.cursor || '';
+          } while (cursor);
+
+          console.log(`Found ${keys.length} KV keys`);
+          const backup = [];
+          for (const key of keys) {
+            const r = await fetch(`${base}/values/${encodeURIComponent(key)}`, { headers });
+            if (!r.ok) continue;
+            const value = await r.text();
+            backup.push({ key, value });
+          }
+          fs.writeFileSync('kv_snapshot/kv_backup.json', JSON.stringify(backup, null, 2), 'utf8');
+
+          const byKey = new Map(backup.map(x => [x.key, x.value]));
+          const hashes = {};
+          const savePub = (name, content) => {
+            if (!content) return;
+            fs.writeFileSync(`kv_snapshot/public/${name}`, content, 'utf8');
+            hashes[name] = crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+          };
+
+          if (byKey.has('perm4.txt')) savePub('ips-v4.txt', byKey.get('perm4.txt'));
+          if (byKey.has('perm48.txt')) savePub('perm48.txt', byKey.get('perm48.txt'));
+          const p64 = backup.filter(x => x.key.startsWith('perm64-') && x.key.endsWith('.txt')).sort((a, b) => a.key.localeCompare(b.key)).map(x => x.value.trim()).filter(Boolean).join('\n');
+          if (p64) savePub('ips-v6.txt', p64);
+          if (byKey.has('global_cidr4.json')) {
+            try { savePub('cidr4.txt', Object.keys(JSON.parse(byKey.get('global_cidr4.json'))).join('\n')); } catch {}
+          }
+          if (byKey.has('global_cidr6.json')) {
+            try {
+              const j6 = JSON.parse(byKey.get('global_cidr6.json'));
+              if (j6.v48) savePub('cidr48.txt', Object.keys(j6.v48).join('\n'));
+              if (j6.v64) savePub('cidr64.txt', Object.keys(j6.v64).join('\n'));
+            } catch {}
+          }
+          if (byKey.has('outbound_pool_v1')) savePub('sstp.json', byKey.get('outbound_pool_v1'));
+          fs.writeFileSync('kv_snapshot/public/subhub_hashes.json', JSON.stringify(hashes, null, 2), 'utf8');
+          EOF
+
+      - name: Encrypt full KV backup (safe for public repos)
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+        run: |
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in kv_snapshot/kv_backup.json -out kv_snapshot/kv_backup.json.enc -pass env:CF_API_TOKEN
+          rm -f kv_snapshot/kv_backup.json
+
+      - name: Upload encrypted KV snapshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: subhub-kv-init-backup
+          path: kv_snapshot/kv_backup.json.enc
+          retention-days: 90
+
+      - name: Seed public Release (subhub-data) with non-sensitive pools
+        if: github.event.inputs.seed_public_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -n "$(ls -A kv_snapshot/public 2>/dev/null)" ]; then
+            if ! gh release view subhub-data >/dev/null 2>&1; then
+              gh release create subhub-data --title "SubHub Data Pool" --notes "Initial CIDR & SSTP snapshot from KV"
+            fi
+            gh release upload subhub-data kv_snapshot/public/* --clobber
+          fi
