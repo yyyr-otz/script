@@ -360,7 +360,7 @@ init_release_json() {
 
   if [[ "$loaded" != "true" && ! -f "$LOCAL_CONFIG" ]]; then
     echo "==> 尝试从 GitHub Release 下载备用 ${LOCAL_CONFIG}..."
-    gh release download "rules" -p "$LOCAL_CONFIG" 2>/dev/null || true
+    gh release download "rules" -p "$LOCAL_CONFIG" 2>/dev/null || gh release download "linux-amd64" -p "$LOCAL_CONFIG" 2>/dev/null || true
     if [[ -f "$LOCAL_CONFIG" ]] && jq empty "$LOCAL_CONFIG" >/dev/null 2>&1; then
       loaded=true
     fi
@@ -926,9 +926,17 @@ main() {
     run_task "$t" &
     main_pids+=($!)
   done
-  for pid in "${main_pids[@]}"; do
-    wait "$pid"
+  local task_failed=false
+  for i in "${!main_pids[@]}"; do
+    if ! wait "${main_pids[$i]}"; then
+      echo "❌ [任务失败] ${tasks_to_run[$i]} 执行异常退出" >&2
+      task_failed=true
+    fi
   done
+  if [[ "$task_failed" == "true" ]]; then
+    echo "❌ 阶段 1 有并发任务失败，中止后续上传" >&2
+    exit 1
+  fi
 
   echo "=========================================================="
   echo "阶段 2: 批量推送构建产物到 GitHub Release..."
