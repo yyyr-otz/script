@@ -1,4 +1,4 @@
-name: 统一构建与 SubHub 同步
+name: SubHub 同步
 
 on:
   workflow_dispatch:
