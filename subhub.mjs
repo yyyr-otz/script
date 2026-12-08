@@ -589,62 +589,61 @@ async function main() {
     return false;
   };
 
-  console.log('==> 1. 读取 CF KV 订阅列表与配置...');
-  const subsList = (await kvGetJson('subs_list.json', [{ id: 'default', name: '默认主配置', path: 'sub' }])) || [{ id: 'default', name: '默认主配置', path: 'sub' }];
+  console.log('==> 1. 读取全局 ADD.txt 与配置...');
   const srcMeta = (await kvGetJson('src_meta.json', {})) || {};
   let srcMetaDirty = false;
 
-  const allAggregatedIps = [];
+  const [addRaw, cfgJson, oldPoolRaw] = await Promise.all([
+    kvGetText('ADD.txt'),
+    kvGetJson('config.json', {}),
+    kvGetText('best_ips_pool.txt')
+  ]);
+  const lines = (addRaw || '').split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
+  const bestApis = [], localIps = [];
+  for (const l of lines) {
+    if (/^(sub|https?):\/\//i.test(l)) bestApis.push(l);
+    else if (!l.includes('://')) localIps.push(l);
+  }
+
+  // 清理 src_meta.json 中已从 ADD.txt 移除的失效链接
+  const activeRawUrls = new Set(bestApis.map(a => {
+    const hi = a.indexOf('#');
+    return (hi > -1 ? a.slice(0, hi) : a).trim();
+  }));
+  for (const oldUrl of Object.keys(srcMeta)) {
+    if (!activeRawUrls.has(oldUrl)) {
+      delete srcMeta[oldUrl];
+      srcMetaDirty = true;
+    }
+  }
+
   const allFreshSet = new Set();
-  let anyUpstreamChanged = false;
-
-  for (const sub of subsList) {
-    const isDef = !sub.id || sub.id === 'default';
-    const addKey = isDef ? 'ADD.txt' : `${sub.id}:ADD.txt`;
-    const cfgKey = isDef ? 'config.json' : `${sub.id}:config.json`;
-    const poolKey = isDef ? 'best_ips_pool.txt' : `${sub.id}:best_ips_pool.txt`;
-
-    const [addRaw, cfgJson, oldPoolRaw] = await Promise.all([
-      kvGetText(addKey),
-      kvGetJson(cfgKey, {}),
-      kvGetText(poolKey)
-    ]);
-    const lines = (addRaw || '').split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
-    const bestApis = [], localIps = [];
-    for (const l of lines) {
-      if (/^(sub|https?):\/\//i.test(l)) bestApis.push(l);
-      else if (!l.includes('://')) localIps.push(l);
-    }
-    for (const l of localIps) {
-      const a = parseItemToAddr(l);
-      if (a) allFreshSet.add(a);
-    }
-
-    const appendSource = cfgJson?.优选订阅生成?.追加源别名 !== false;
-    const { ipLines, nodeLines, fresh, metaDirty } = bestApis.length
-      ? await fetchRemoteApis(bestApis, appendSource, srcMeta, nowIso)
-      : { ipLines: [], nodeLines: [], fresh: new Set(), metaDirty: false };
-    if (metaDirty) srcMetaDirty = true;
-    if (fresh.size > 0 || localIps.length > 0) anyUpstreamChanged = true;
-    for (const a of fresh) allFreshSet.add(a);
-
-    const dedupedIps = dedupeIpItems(ipLines);
-    const poolText = [...nodeLines, ...dedupedIps].join('\n');
-    const newPoolHash = sha256(poolText);
-    const oldPoolHash = sha256(oldPoolRaw || '');
-
-    if (FORCE_UPDATE || newPoolHash !== oldPoolHash) {
-      kvBulkWrites.push({ key: poolKey, value: poolText });
-      console.log(`==> [KV 更新] ${poolKey}: ${dedupedIps.length} 条优选 IP, ${nodeLines.length} 条外部节点`);
-    } else {
-      console.log(`==> [KV 跳过] ${poolKey} 内容哈希未变`);
-    }
-    allAggregatedIps.push(...localIps, ...dedupedIps);
+  for (const l of localIps) {
+    const a = parseItemToAddr(l);
+    if (a) allFreshSet.add(a);
   }
 
-  if (srcMetaDirty) {
-    kvBulkWrites.push({ key: 'src_meta.json', value: JSON.stringify(srcMeta) });
+  const appendSource = cfgJson?.优选订阅生成?.追加源别名 !== false;
+  const { ipLines, nodeLines, fresh, metaDirty } = bestApis.length
+    ? await fetchRemoteApis(bestApis, appendSource, srcMeta, nowIso)
+    : { ipLines: [], nodeLines: [], fresh: new Set(), metaDirty: false };
+  if (metaDirty) srcMetaDirty = true;
+  for (const a of fresh) allFreshSet.add(a);
+
+  const dedupedIps = dedupeIpItems(ipLines);
+  const poolText = [...nodeLines, ...dedupedIps].join('\n');
+  const newPoolHash = sha256(poolText);
+  const oldPoolHash = sha256(oldPoolRaw || '');
+
+  if (FORCE_UPDATE || newPoolHash !== oldPoolHash) {
+    kvBulkWrites.push({ key: 'best_ips_pool.txt', value: poolText });
+    console.log(`==> [KV 更新] best_ips_pool.txt: ${dedupedIps.length} 条优选 IP, ${nodeLines.length} 条外部节点`);
+  } else {
+    console.log('==> [KV 跳过] best_ips_pool.txt 内容哈希未变');
   }
+
+  const allAggregatedIps = [...localIps, ...dedupedIps];
+  const anyUpstreamChanged = fresh.size > 0 || localIps.length > 0;
 
   console.log('==> 2. 更新 CIDR 热库与永续池...');
   if (allAggregatedIps.length > 0 && (anyUpstreamChanged || FORCE_UPDATE)) {
@@ -660,6 +659,7 @@ async function main() {
     if (res4.changed || FORCE_UPDATE) {
       kvBulkWrites.push({ key: 'global_cidr4.json', value: JSON.stringify(res4.dict) });
     }
+    writeReleaseAsset('global_cidr4.json', JSON.stringify(res4.dict));
     writeReleaseAsset('cidr4.txt', Object.keys(res4.dict).join('\n'));
 
     const g48 = raw6?.v48 || {};
@@ -669,6 +669,7 @@ async function main() {
     if (r48.changed || r64.changed || FORCE_UPDATE) {
       kvBulkWrites.push({ key: 'global_cidr6.json', value: JSON.stringify({ updated_at: nowIso, v48: r48.dict, v64: r64.dict }) });
     }
+    writeReleaseAsset('global_cidr6.json', JSON.stringify({ updated_at: nowIso, v48: r48.dict, v64: r64.dict }));
     writeReleaseAsset('cidr48.txt', Object.keys(r48.dict).join('\n'));
     writeReleaseAsset('cidr64.txt', Object.keys(r64.dict).join('\n'));
 
@@ -684,6 +685,7 @@ async function main() {
 
     const p4 = mergePerm(perm4Raw, Object.keys(ext.cidr4Map));
     if (p4.added > 0) kvBulkWrites.push({ key: PERM_V4_KEY, value: p4.text });
+    writeReleaseAsset('perm4.txt', p4.text);
     writeReleaseAsset('ips-v4.txt', p4.text);
 
     const p48 = mergePerm(perm48Raw, Object.keys(ext.cidr48Map));
@@ -704,7 +706,10 @@ async function main() {
       const inc = groups64.get(gName) || [];
       const merged = mergePerm(oldTxt, inc);
       if (merged.added > 0) kvBulkWrites.push({ key: k, value: merged.text });
-      if (merged.text) allPerm64Chunks.push(merged.text);
+      if (merged.text) {
+        writeReleaseAsset(k, merged.text);
+        allPerm64Chunks.push(merged.text);
+      }
     }
     writeReleaseAsset('ips-v6.txt', allPerm64Chunks.join('\n'));
   }
