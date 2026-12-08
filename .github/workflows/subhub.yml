@@ -116,3 +116,12 @@ jobs:
           WEBDAV_CONFIG: ${{ secrets.WEBDAV_CONFIG }}
           FORCE_UPDATE: ${{ github.event.inputs.force_update || 'false' }}
         run: ./release.sh "${{ steps.plan.outputs.release_target }}"
+        
+      - name: 清理工作流历史
+        if: always()
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ secrets.MYPAT || secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          retain_days: 0
+          keep_minimum_runs: 1
