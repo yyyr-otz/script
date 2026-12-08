@@ -1,0 +1,118 @@
+name: 统一构建与 SubHub 同步
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "执行目标：all(全部) / subhub(仅订阅池) / release(仅软件与规则) / 具体任务名"
+        required: false
+        default: "all"
+      force_update:
+        description: "忽略版本号与哈希，强制全量更新"
+        required: false
+        default: "false"
+
+concurrency:
+  group: unified-sync-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  run:
+    name: SubHub 同步与资产发布
+    runs-on: ubuntu-slim
+    steps:
+      - name: 解析执行范围
+        id: plan
+        run: |
+          T="${{ github.event.inputs.target || 'all' }}"
+          RUN_SUBHUB="false"
+          RUN_RELEASE="false"
+          RELEASE_TARGET="all"
+          if [ "$T" = "all" ]; then
+            RUN_SUBHUB="true"
+            RUN_RELEASE="true"
+            RELEASE_TARGET="all"
+          elif [ "$T" = "subhub" ]; then
+            RUN_SUBHUB="true"
+          elif [ "$T" = "release" ]; then
+            RUN_RELEASE="true"
+            RELEASE_TARGET="all"
+          else
+            RUN_RELEASE="true"
+            RELEASE_TARGET="$T"
+          fi
+          echo "run_subhub=${RUN_SUBHUB}" >> "$GITHUB_OUTPUT"
+          echo "run_release=${RUN_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "release_target=${RELEASE_TARGET}" >> "$GITHUB_OUTPUT"
+          echo "📋 执行计划: target=${T} | SubHub=${RUN_SUBHUB} | Release=${RUN_RELEASE} (${RELEASE_TARGET})"
+
+      - name: 按需拉取执行脚本（免 checkout）
+        run: |
+          fetch_repo_file() {
+            local file="$1"
+            curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github.raw" \
+              "https://api.github.com/repos/${GH_REPO}/contents/${file}?ref=${{ github.ref_name }}" -o "$file"
+          }
+          if [ "${{ steps.plan.outputs.run_subhub }}" = "true" ]; then
+            fetch_repo_file "subhub_sync.mjs"
+            echo "✅ 已拉取 subhub_sync.mjs"
+          fi
+          if [ "${{ steps.plan.outputs.run_release }}" = "true" ]; then
+            fetch_repo_file "release.sh"
+            chmod +x release.sh
+            echo "✅ 已拉取 release.sh"
+          fi
+
+      - name: 检查基础解压工具
+        if: steps.plan.outputs.run_release == 'true'
+        run: |
+          if ! command -v unzip >/dev/null 2>&1; then
+            echo "📦 安装 unzip..."
+            sudo apt-get update -qq && sudo apt-get install -y -qq unzip
+          fi
+
+      - name: 下载上次 SubHub Release 哈希记录
+        if: steps.plan.outputs.run_subhub == 'true'
+        run: |
+          if gh release download subhub-data -R "$GH_REPO" -p "subhub_hashes.json" --clobber 2>/dev/null; then
+            echo "✅ 已加载上次的 subhub_hashes.json"
+          else
+            echo "ℹ️ 未找到历史哈希记录，初始化为空"
+            echo "{}" > subhub_hashes.json
+          fi
+
+      - name: 执行 SubHub KV 与 SSTP 探测同步
+        id: subhub
+        if: steps.plan.outputs.run_subhub == 'true'
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          FORCE_UPDATE: ${{ github.event.inputs.force_update || 'false' }}
+        run: node subhub_sync.mjs
+
+      - name: 上传 SubHub 变动资产到 Release (subhub-data)
+        if: steps.plan.outputs.run_subhub == 'true' && steps.subhub.outputs.release_changed == 'true'
+        run: |
+          if ! gh release view subhub-data -R "$GH_REPO" >/dev/null 2>&1; then
+            echo "📦 首次创建 Release: subhub-data"
+            gh release create subhub-data -R "$GH_REPO" --target "${{ github.ref_name }}" --title "SubHub 数据池" --notes "自动同步的 SSTP 节点池、优选 IP 与 CIDR 热库/永续池"
+          fi
+          gh release upload subhub-data dist/subhub/* -R "$GH_REPO" --clobber
+          echo "✅ SubHub Release 资产上传完成"
+
+      - name: 执行软件与规则发布脚本 (release.sh)
+        if: steps.plan.outputs.run_release == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WEBDAV_AUTH: ${{ secrets.WEBDAV_AUTH }}
+          WEBDAV_CONFIG: ${{ secrets.WEBDAV_CONFIG }}
+          FORCE_UPDATE: ${{ github.event.inputs.force_update || 'false' }}
+        run: ./release.sh "${{ steps.plan.outputs.release_target }}"
