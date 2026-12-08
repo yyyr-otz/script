@@ -705,7 +705,6 @@ async function main() {
     const p4 = mergePerm(perm4Raw, Object.keys(ext.cidr4Map));
     if (p4.added > 0) kvBulkWrites.push({ key: PERM_V4_KEY, value: p4.text });
     writeReleaseAsset('perm4.txt', p4.text);
-    writeReleaseAsset('rules_v4.txt', p4.text);
 
     const p48 = mergePerm(perm48Raw, Object.keys(ext.cidr48Map));
     if (p48.added > 0) kvBulkWrites.push({ key: PERM_V48_KEY, value: p48.text });
@@ -730,7 +729,7 @@ async function main() {
         allPerm64Chunks.push(merged.text);
       }
     }
-    writeReleaseAsset('rules_v6.txt', allPerm64Chunks.join('\n'));
+    writeReleaseAsset('perm64.txt', allPerm64Chunks.join('\n'));
   }
 
   console.log('==> 3. 检查 SSTP 源表与节点可用性...');
