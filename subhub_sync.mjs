@@ -13,7 +13,7 @@ const FORCE_UPDATE = process.env.FORCE_UPDATE === 'true' || process.env.FORCE_UP
 const OUT_DIR = path.resolve('dist/subhub');
 fs.mkdirSync(OUT_DIR, { recursive: true });
 
-const OUTBOUND_POOL_KV_KEY = 'outbound_pool_v1';
+const OUTBOUND_POOL_KV_KEY = 'sstp_pool.json';
 const DEFAULT_VPNGATE_URL = (process.env.VPNGATE_URL || 'https://raw.githubusercontent.com/svg8bit/vpngate-pool/refs/heads/main/servers.csv').trim();
 const FALLBACK_VPNGATE_URL = 'https://www.vpngate.net/api/iphone/';
 const DEFAULT_SSTP_COUNTRIES = ((process.env.SSTP_COUNTRIES || 'JP,KR,US').split(/[,\s]+/).map(s => s.trim().toUpperCase()).filter(s => /^[A-Z]{2}$/.test(s)));
@@ -197,7 +197,7 @@ function parseItemToAddr(raw) {
 }
 
 function extractIPsAndCIDRs(rawList = []) {
-  const ip4Set = new Set(), ip6Set = new Set();
+  const ip4Set = new Set(), ip6Set = new Set(), domainSet = new Set();
   const c4Sets = new Map(), c48Sets = new Map(), c64Sets = new Map();
   const addSet = (map, key, val) => {
     let s = map.get(key);
@@ -216,12 +216,14 @@ function extractIPsAndCIDRs(rawList = []) {
         ip6Set.add(v6.ip);
         addSet(c48Sets, v6.cidr48, v6.ip);
         addSet(c64Sets, v6.cidr64, v6.ip);
+      } else if (/^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(addr)) {
+        domainSet.add(addr);
       }
     }
   }
   const toObj = map => Object.fromEntries([...map].map(([k, s]) => [k, [...s]]));
   return {
-    ip4: [...ip4Set], ip6: [...ip6Set],
+    ip4: [...ip4Set], ip6: [...ip6Set], domains: [...domainSet],
     cidr4Map: toObj(c4Sets), cidr48Map: toObj(c48Sets), cidr64Map: toObj(c64Sets)
   };
 }
@@ -655,9 +657,17 @@ async function main() {
   console.log('==> 2. 更新 CIDR 热库与永续池...');
   if (allAggregatedIps.length > 0 && (anyUpstreamChanged || FORCE_UPDATE)) {
     const ext = extractIPsAndCIDRs(allAggregatedIps);
+    // 导出当前优选 IP 拆分与现算网段（纯文本）
+    writeReleaseAsset('yxip-v4.txt', ext.ip4.join('\n'));
+    writeReleaseAsset('yxip-v6.txt', ext.ip6.join('\n'));
+    writeReleaseAsset('yxip-domain.txt', ext.domains.join('\n'));
+    writeReleaseAsset('cidr4.txt', Object.keys(ext.cidr4Map).join('\n'));
+    writeReleaseAsset('cidr48.txt', Object.keys(ext.cidr48Map).join('\n'));
+    writeReleaseAsset('cidr64.txt', Object.keys(ext.cidr64Map).join('\n'));
+
     const [g4, raw6, perm4Raw, perm48Raw] = await Promise.all([
-      kvGetJson('global_cidr4.json', {}),
-      kvGetJson('global_cidr6.json', {}),
+      kvGetJson('hot_cidr4.json', {}),
+      kvGetJson('hot_cidr6.json', {}),
       kvGetText(PERM_V4_KEY),
       kvGetText(PERM_V48_KEY)
     ]);
@@ -665,10 +675,10 @@ async function main() {
     const res4 = mergeCidrDict(g4 || {}, ext.cidr4Map, isPublicIPv4, CIDR_POLICY.v4.maxIps, CIDR_POLICY.v4.maxCapacity, nowIso, nowMs, allFreshSet, CIDR_POLICY.roundMs, CIDR_POLICY.v4.strengthK);
     console.log(`  📊 热库统计: /24=${Object.keys(res4.dict).length} (${res4.changed ? '有更新' : '无变化'})`);
     if (res4.changed || FORCE_UPDATE) {
-      kvBulkWrites.push({ key: 'global_cidr4.json', value: JSON.stringify(res4.dict) });
+      kvBulkWrites.push({ key: 'hot_cidr4.json', value: JSON.stringify(res4.dict) });
     }
-    writeReleaseAsset('global_cidr4.json', JSON.stringify(res4.dict));
-    writeReleaseAsset('cidr4.txt', Object.keys(res4.dict).join('\n'));
+    writeReleaseAsset('hot_cidr4.json', JSON.stringify(res4.dict));
+    writeReleaseAsset('hot_cidr4.txt', Object.keys(res4.dict).join('\n'));
 
     const g48 = raw6?.v48 || {};
     const g64 = raw6?.v64 || {};
@@ -676,11 +686,11 @@ async function main() {
     const r64 = mergeCidrDict(g64, ext.cidr64Map, ip => Boolean(parseIPv6(ip)), CIDR_POLICY.v6_64.maxIps, CIDR_POLICY.v6_64.maxCapacity, nowIso, nowMs, allFreshSet, CIDR_POLICY.roundMs, CIDR_POLICY.v6_64.strengthK);
     console.log(`  📊 热库统计: /48=${Object.keys(r48.dict).length} (${r48.changed ? '有更新' : '无变化'}), /64=${Object.keys(r64.dict).length} (${r64.changed ? '有更新' : '无变化'})`);
     if (r48.changed || r64.changed || FORCE_UPDATE) {
-      kvBulkWrites.push({ key: 'global_cidr6.json', value: JSON.stringify({ updated_at: nowIso, v48: r48.dict, v64: r64.dict }) });
+      kvBulkWrites.push({ key: 'hot_cidr6.json', value: JSON.stringify({ updated_at: nowIso, v48: r48.dict, v64: r64.dict }) });
     }
-    writeReleaseAsset('global_cidr6.json', JSON.stringify({ updated_at: nowIso, v48: r48.dict, v64: r64.dict }));
-    writeReleaseAsset('cidr48.txt', Object.keys(r48.dict).join('\n'));
-    writeReleaseAsset('cidr64.txt', Object.keys(r64.dict).join('\n'));
+    writeReleaseAsset('hot_cidr6.json', JSON.stringify({ updated_at: nowIso, v48: r48.dict, v64: r64.dict }));
+    writeReleaseAsset('hot_cidr48.txt', Object.keys(r48.dict).join('\n'));
+    writeReleaseAsset('hot_cidr64.txt', Object.keys(r64.dict).join('\n'));
 
     const mergePerm = (existingTxt, incoming) => {
       const set = new Set((existingTxt || '').split('\n').map(s => s.trim()).filter(Boolean));
@@ -695,7 +705,7 @@ async function main() {
     const p4 = mergePerm(perm4Raw, Object.keys(ext.cidr4Map));
     if (p4.added > 0) kvBulkWrites.push({ key: PERM_V4_KEY, value: p4.text });
     writeReleaseAsset('perm4.txt', p4.text);
-    writeReleaseAsset('ips-v4.txt', p4.text);
+    writeReleaseAsset('rules_v4.txt', p4.text);
 
     const p48 = mergePerm(perm48Raw, Object.keys(ext.cidr48Map));
     if (p48.added > 0) kvBulkWrites.push({ key: PERM_V48_KEY, value: p48.text });
@@ -720,7 +730,7 @@ async function main() {
         allPerm64Chunks.push(merged.text);
       }
     }
-    writeReleaseAsset('ips-v6.txt', allPerm64Chunks.join('\n'));
+    writeReleaseAsset('rules_v6.txt', allPerm64Chunks.join('\n'));
   }
 
   console.log('==> 3. 检查 SSTP 源表与节点可用性...');
@@ -768,7 +778,7 @@ async function main() {
       } else {
         console.log('  ⏭️ [KV 跳过] outbound_pool_v1 存活节点集合未变');
       }
-      writeReleaseAsset('sstp.json', JSON.stringify(poolData, null, 2));
+      writeReleaseAsset('sstp_pool.json', JSON.stringify(poolData, null, 2));
     } else {
       console.warn('  ⚠️ 本轮 SSTP 探测存活为 0，保留 KV 历史节点池');
     }
