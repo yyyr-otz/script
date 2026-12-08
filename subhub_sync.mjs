@@ -391,10 +391,12 @@ async function fetchRemoteApis(bestApis, appendSource = true, srcMeta = {}, nowI
   for (let i = 0; i < results.length; i++) {
     const r = results[i];
     if (r.status !== 'fulfilled') {
-      console.warn(`⚠️ 拉取订阅源失败 (${bestApis[i]}): ${r.reason?.message || r.reason}`);
+      console.warn(`  ❌ [拉取失败] ${bestApis[i]} -> ${r.reason?.message || r.reason}`);
       continue;
     }
-    const { lines, sourceTag, sourceOv, changed } = r.value;
+    const { rawUrl, lines, sourceTag, sourceOv, changed } = r.value;
+    const tagTxt = sourceTag ? ` [${sourceTag}]` : '';
+    console.log(`  ${changed ? '🔄 [源有变动]' : '⏭️ [源无变动]'}${tagTxt} ${rawUrl} (${lines.length} 行)`);
     for (const line of lines) {
       if (line.includes('://')) nodeLines.push(attachSourceTag(line, sourceTag, false, sourceOv));
       else if (line.includes('.') || line.includes(':')) {
@@ -543,7 +545,7 @@ function probeSstpCandidate(candidate, timeoutMs) {
   });
 }
 
-async function runSstpProbe() {
+async function fetchSstpCsv() {
   let csvText = '', sourceName = 'vpngate-pool';
   try {
     const res = await fetch(DEFAULT_VPNGATE_URL, { headers: { 'User-Agent': 'SubHub-Sync/3.4' }, signal: AbortSignal.timeout(12000) });
@@ -555,6 +557,10 @@ async function runSstpProbe() {
       if (res.ok) { csvText = await res.text(); sourceName = 'vpngate-iphone'; }
     } catch {}
   }
+  return { csvText, sourceName };
+}
+
+async function runSstpProbe(csvText, sourceName) {
   if (!csvText) return { alive: [], sourceName, probed: 0, error: 'fetch_failed' };
   const parsed = parseVpngateCandidates(csvText, DEFAULT_SSTP_COUNTRIES, SSTP_MAX_SESSIONS);
   const candidates = selectBalancedCandidates(parsed, DEFAULT_SSTP_COUNTRIES, SSTP_PROBE_LIMIT);
@@ -611,6 +617,7 @@ async function main() {
     return (hi > -1 ? a.slice(0, hi) : a).trim();
   }));
   for (const oldUrl of Object.keys(srcMeta)) {
+    if (oldUrl.startsWith('__')) continue;
     if (!activeRawUrls.has(oldUrl)) {
       delete srcMeta[oldUrl];
       srcMetaDirty = true;
@@ -656,6 +663,7 @@ async function main() {
     ]);
 
     const res4 = mergeCidrDict(g4 || {}, ext.cidr4Map, isPublicIPv4, CIDR_POLICY.v4.maxIps, CIDR_POLICY.v4.maxCapacity, nowIso, nowMs, allFreshSet, CIDR_POLICY.roundMs, CIDR_POLICY.v4.strengthK);
+    console.log(`  📊 热库统计: /24=${Object.keys(res4.dict).length} (${res4.changed ? '有更新' : '无变化'})`);
     if (res4.changed || FORCE_UPDATE) {
       kvBulkWrites.push({ key: 'global_cidr4.json', value: JSON.stringify(res4.dict) });
     }
@@ -666,6 +674,7 @@ async function main() {
     const g64 = raw6?.v64 || {};
     const r48 = mergeCidrDict(g48, ext.cidr48Map, ip => Boolean(parseIPv6(ip)), CIDR_POLICY.v6_48.maxIps, CIDR_POLICY.v6_48.maxCapacity, nowIso, nowMs, allFreshSet, CIDR_POLICY.roundMs, CIDR_POLICY.v6_48.strengthK);
     const r64 = mergeCidrDict(g64, ext.cidr64Map, ip => Boolean(parseIPv6(ip)), CIDR_POLICY.v6_64.maxIps, CIDR_POLICY.v6_64.maxCapacity, nowIso, nowMs, allFreshSet, CIDR_POLICY.roundMs, CIDR_POLICY.v6_64.strengthK);
+    console.log(`  📊 热库统计: /48=${Object.keys(r48.dict).length} (${r48.changed ? '有更新' : '无变化'}), /64=${Object.keys(r64.dict).length} (${r64.changed ? '有更新' : '无变化'})`);
     if (r48.changed || r64.changed || FORCE_UPDATE) {
       kvBulkWrites.push({ key: 'global_cidr6.json', value: JSON.stringify({ updated_at: nowIso, v48: r48.dict, v64: r64.dict }) });
     }
@@ -714,32 +723,61 @@ async function main() {
     writeReleaseAsset('ips-v6.txt', allPerm64Chunks.join('\n'));
   }
 
-  console.log('==> 3. 并发探测 SSTP 节点可用性...');
-  const sstpRes = await runSstpProbe();
-  console.log(`==> SSTP 探测完成: 存活 ${sstpRes.alive.length}/${sstpRes.probed}`);
-  if (sstpRes.alive.length > 0) {
-    const oldPool = await kvGetJson(OUTBOUND_POOL_KV_KEY, {});
-    const normAlive = sstpRes.alive.map(n => `${n.host}:${n.port}`).sort().join('\n');
-    const oldAliveList = Array.isArray(oldPool?.pools?.sstp) ? oldPool.pools.sstp : [];
-    const normOld = oldAliveList.map(n => `${n.host}:${n.port}`).sort().join('\n');
-    const poolData = {
-      version: 1,
-      updated: nowMs,
-      source: sstpRes.sourceName,
-      countries: DEFAULT_SSTP_COUNTRIES,
-      pools: { ...(oldPool?.pools || {}), sstp: sstpRes.alive }
-    };
-    if (FORCE_UPDATE || sha256(normAlive) !== sha256(normOld)) {
-      kvBulkWrites.push({ key: OUTBOUND_POOL_KV_KEY, value: JSON.stringify(poolData) });
-      console.log('==> [KV 更新] outbound_pool_v1 存活集合已变化');
-    } else {
-      console.log('==> [KV 跳过] outbound_pool_v1 存活节点集合未变');
-    }
-    const sstpJsonStr = JSON.stringify(poolData, null, 2);
-    writeReleaseAsset('sstp.json', sstpJsonStr);
+  console.log('==> 3. 检查 SSTP 源表与节点可用性...');
+  const oldPool = await kvGetJson(OUTBOUND_POOL_KV_KEY, {});
+  const oldAliveList = Array.isArray(oldPool?.pools?.sstp) ? oldPool.pools.sstp : [];
+  const { csvText, sourceName } = await fetchSstpCsv();
+  const csvHash = csvText ? sha256(csvText).slice(0, 12) : '';
+  const prevCsvHash = srcMeta.__sstp_csv__?.h || '';
+  const csvChanged = Boolean(csvHash && csvHash !== prevCsvHash);
+  const sstpAgeMs = nowMs - (Number(oldPool?.updated) || 0);
+  const sstpMinIntervalMs = (Number(process.env.SSTP_MIN_INTERVAL_HOURS) || 3) * 3600 * 1000;
+
+  if (!FORCE_UPDATE && oldAliveList.length > 0 && !csvChanged && sstpAgeMs < sstpMinIntervalMs) {
+    const minsAgo = Math.round(sstpAgeMs / 60000);
+    console.log(`  ⏭️ [SSTP 跳过探测] servers.csv 未变动且距上次探测仅 ${minsAgo} 分钟，沿用现有 ${oldAliveList.length} 个存活节点`);
   } else {
-    console.warn('⚠️ 本轮 SSTP 探测存活为 0，保留 KV 历史节点池');
+    console.log(`  🔍 开始并发探测 SSTP (${csvChanged ? 'servers.csv 有变动' : (FORCE_UPDATE ? '强制更新' : '定时复检')})...`);
+    if (csvHash && csvChanged) {
+      srcMeta.__sstp_csv__ = { h: csvHash, c: nowIso };
+      srcMetaDirty = true;
+    }
+    const sstpRes = await runSstpProbe(csvText, sourceName);
+    const byCc = {};
+    for (const n of sstpRes.alive) byCc[n.cc] = (byCc[n.cc] || 0) + 1;
+    console.log(`  📡 SSTP 探测完成: 存活 ${sstpRes.alive.length}/${sstpRes.probed} (${Object.entries(byCc).map(([k, v]) => `${k}:${v}`).join(' ') || '无'})`);
+    if (sstpRes.alive.length > 0) {
+      const oldSet = new Set(oldAliveList.map(n => `${n.host}:${n.port}`));
+      const newSet = new Set(sstpRes.alive.map(n => `${n.host}:${n.port}`));
+      const added = [...newSet].filter(x => !oldSet.has(x));
+      const removed = [...oldSet].filter(x => !newSet.has(x));
+      const normAlive = [...newSet].sort().join('\n');
+      const normOld = [...oldSet].sort().join('\n');
+      const poolData = {
+        version: 1,
+        updated: nowMs,
+        source: sstpRes.sourceName,
+        countries: DEFAULT_SSTP_COUNTRIES,
+        pools: { ...(oldPool?.pools || {}), sstp: sstpRes.alive }
+      };
+      if (FORCE_UPDATE || sha256(normAlive) !== sha256(normOld)) {
+        kvBulkWrites.push({ key: OUTBOUND_POOL_KV_KEY, value: JSON.stringify(poolData) });
+        console.log(`  ✅ [KV 更新] outbound_pool_v1 变动: 新增 ${added.length} 个, 下线 ${removed.length} 个`);
+        if (added.length) console.log(`     + 新增: ${added.slice(0, 8).join(', ')}${added.length > 8 ? ' ...' : ''}`);
+        if (removed.length) console.log(`     - 下线: ${removed.slice(0, 8).join(', ')}${removed.length > 8 ? ' ...' : ''}`);
+      } else {
+        console.log('  ⏭️ [KV 跳过] outbound_pool_v1 存活节点集合未变');
+      }
+      writeReleaseAsset('sstp.json', JSON.stringify(poolData, null, 2));
+    } else {
+      console.warn('  ⚠️ 本轮 SSTP 探测存活为 0，保留 KV 历史节点池');
+    }
   }
+
+  if (srcMetaDirty) {
+    kvBulkWrites.push({ key: 'src_meta.json', value: JSON.stringify(srcMeta) });
+  }
+  writeReleaseAsset('src_meta.json', JSON.stringify(srcMeta, null, 2));
 
   if (kvBulkWrites.length > 0) {
     console.log(`==> 4. 批量写入 CF KV (${kvBulkWrites.length} 个键)...`);
