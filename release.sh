@@ -8,6 +8,7 @@ LOCAL_CONFIG="release.json"
 UPDATED_COUNT=0
 MAX_WEBDAV_JOBS=5       # WebDAV 并发传输连接数
 WEBDAV_FAILED=false     # 标记 WebDAV 推送是否有失败项
+WEBDAV_ONLINE=false     # 标记本次启动时 NAS WebDAV 是否可达
 
 # 初始化临时状态目录
 mkdir -p dist/linux-amd64 dist/linux-arm64 dist/rules dist/.versions dist/.webdav_reports dist/.sha256_updates dist/.rules_changed
@@ -252,6 +253,11 @@ trigger_nginx_restarts() {
     return 0
   fi
 
+  if [[ "$WEBDAV_ONLINE" != "true" ]]; then
+    echo "⏭️ [跳过 NAS 通知] WebDAV 不可达（NAS 离线），已跳过触发 /restart，待下次连通时自动补齐"
+    return 0
+  fi
+
   local nginx_url nginx_key
   nginx_url=$(jq -r '.nginx.url // empty' "$LOCAL_CONFIG" 2>/dev/null || echo "")
   nginx_key=$(jq -r '.nginx.key // empty' "$LOCAL_CONFIG" 2>/dev/null || echo "")
@@ -344,13 +350,17 @@ init_release_json() {
       if jq empty "$LOCAL_CONFIG" >/dev/null 2>&1; then
         echo "==> 成功从 NAS 加载 release.json (包含 tasks, version 与 sha256)"
         loaded=true
+        WEBDAV_ONLINE=true
       fi
+    fi
+    if [[ "$WEBDAV_ONLINE" != "true" ]]; then
+      echo "⚠️ [NAS 离线] WebDAV 不可达，本次照常构建并更新 GitHub Release，跳过 NAS 回写与 /restart 通知（待下次 WebDAV 连通时自动按 NAS 本地旧状态补齐）"
     fi
   fi
 
   if [[ "$loaded" != "true" && ! -f "$LOCAL_CONFIG" ]]; then
     echo "==> 尝试从 GitHub Release 下载备用 ${LOCAL_CONFIG}..."
-    gh release download "linux-amd64" -p "$LOCAL_CONFIG" 2>/dev/null || true
+    gh release download "rules" -p "$LOCAL_CONFIG" 2>/dev/null || true
     if [[ -f "$LOCAL_CONFIG" ]] && jq empty "$LOCAL_CONFIG" >/dev/null 2>&1; then
       loaded=true
     fi
@@ -459,14 +469,16 @@ sync_release_json() {
 
   # 只要有任意一项成功提交，即同步回写 release.json（仅保留成功项，失败项留待下次补传）
   if [[ "$committed_items" -gt 0 || "$FORCE_UPDATE" == "true" ]]; then
-    if [[ "$WEBDAV_ENABLED" == "true" ]]; then
+    if [[ "$WEBDAV_ENABLED" == "true" && "$WEBDAV_ONLINE" == "true" ]]; then
       echo "==> 正在回写 release.json 到 NAS WebDAV (已提交 ${committed_items} 项成功更新)..."
       upload_to_webdav_async "$LOCAL_CONFIG" "$WEBDAV_DIR" "$WEBDAV_FILE" "system" ""
       wait
+    elif [[ "$WEBDAV_ENABLED" == "true" ]]; then
+      echo "⏭️ [跳过 WebDAV 回写] NAS 当前离线，已跳过 release.json 回写，仅更新 GitHub Release 备份"
     fi
 
-    echo "==> 正在备份 release.json 到 GitHub Release (linux-amd64)..."
-    gh_upload_with_retry "linux-amd64" "$LOCAL_CONFIG" || true
+    echo "==> 正在备份 release.json 到 GitHub Release (rules)..."
+    gh_upload_with_retry "rules" "$LOCAL_CONFIG" || true
   else
     echo "==> 本次无新增成功同步项，无需回写 release.json"
   fi
