@@ -1,0 +1,760 @@
+#!/usr/bin/env node
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import tls from 'node:tls';
+
+// ======================== 环境与基础配置 ========================
+const CF_ACCOUNT_ID = (process.env.CF_ACCOUNT_ID || '').trim();
+const CF_KV_NAMESPACE_ID = (process.env.CF_KV_NAMESPACE_ID || '').trim();
+const CF_API_TOKEN = (process.env.CF_API_TOKEN || '').trim();
+const FORCE_UPDATE = process.env.FORCE_UPDATE === 'true' || process.env.FORCE_UPDATE === '1';
+
+const OUT_DIR = path.resolve('dist/subhub');
+fs.mkdirSync(OUT_DIR, { recursive: true });
+
+const OUTBOUND_POOL_KV_KEY = 'outbound_pool_v1';
+const DEFAULT_VPNGATE_URL = (process.env.VPNGATE_URL || 'https://raw.githubusercontent.com/svg8bit/vpngate-pool/refs/heads/main/servers.csv').trim();
+const FALLBACK_VPNGATE_URL = 'https://www.vpngate.net/api/iphone/';
+const DEFAULT_SSTP_COUNTRIES = ((process.env.SSTP_COUNTRIES || 'JP,KR,US').split(/[,\s]+/).map(s => s.trim().toUpperCase()).filter(s => /^[A-Z]{2}$/.test(s)));
+const SSTP_MAX_SESSIONS = Math.max(1, Number(process.env.SSTP_MAX_SESSIONS) || 40);
+const SSTP_PROBE_LIMIT = Math.max(1, Math.min(60, Number(process.env.SSTP_PROBE_LIMIT) || 36));
+const SSTP_PROBE_CONCURRENCY = Math.max(1, Math.min(20, Number(process.env.SSTP_PROBE_CONCURRENCY) || 8));
+const SSTP_PROBE_TIMEOUT_MS = Math.max(1000, Math.min(10000, Number(process.env.SSTP_PROBE_TIMEOUT_MS) || 3500));
+
+const HOT_POOL_MAX_V4 = 2000;
+const HOT_POOL_MAX_V48 = 1000;
+const HOT_POOL_MAX_V64 = 2000;
+const PERM_MAX_LINES = 20000;
+const PERM_V4_KEY = 'perm4.txt';
+const PERM_V48_KEY = 'perm48.txt';
+const PERM_V64_PREFIX = 'perm64-';
+
+const SOURCE_TAG_SEP = '\u0001';
+const OVERRIDE_SEP = '\u0002';
+
+const CIDR_POLICY = {
+  v4: { maxCapacity: HOT_POOL_MAX_V4, maxIps: 100, strengthK: 20 },
+  v6_48: { maxCapacity: HOT_POOL_MAX_V48, maxIps: 50, strengthK: 30 },
+  v6_64: { maxCapacity: HOT_POOL_MAX_V64, maxIps: 50, strengthK: 3 },
+  sandboxMs: 24 * 3600 * 1000,
+  ttlMs: 7 * 24 * 3600 * 1000,
+  halfLifeDays: 3,
+  roundMs: 4 * 3600 * 1000,
+  strengthK: 25,
+  persistWeight: 0.6,
+  breadthWeight: 0.4,
+  tenureDays: 7,
+  tenureBonus: 0.07
+};
+
+const sha256 = str => crypto.createHash('sha256').update(String(str), 'utf8').digest('hex');
+
+// ======================== Cloudflare KV REST 客户端 ========================
+function assertCfEnv() {
+  if (!CF_ACCOUNT_ID || !CF_KV_NAMESPACE_ID || !CF_API_TOKEN) {
+    throw new Error('缺少环境变量: CF_ACCOUNT_ID / CF_KV_NAMESPACE_ID / CF_API_TOKEN');
+  }
+}
+
+const kvBaseUrl = () => `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${CF_KV_NAMESPACE_ID}`;
+
+async function kvGetText(key) {
+  const res = await fetch(`${kvBaseUrl()}/values/${encodeURIComponent(key)}`, {
+    headers: { Authorization: `Bearer ${CF_API_TOKEN}` },
+    signal: AbortSignal.timeout(15000)
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`KV GET ${key} 失败: HTTP ${res.status}`);
+  return await res.text();
+}
+
+async function kvGetJson(key, fallback = null) {
+  const txt = await kvGetText(key);
+  if (txt === null || txt === '') return fallback;
+  try { return JSON.parse(txt); } catch { return fallback; }
+}
+
+async function kvListKeys(prefix) {
+  const keys = [];
+  let cursor = '';
+  do {
+    const u = new URL(`${kvBaseUrl()}/keys`);
+    if (prefix) u.searchParams.set('prefix', prefix);
+    if (cursor) u.searchParams.set('cursor', cursor);
+    const res = await fetch(u.toString(), {
+      headers: { Authorization: `Bearer ${CF_API_TOKEN}` },
+      signal: AbortSignal.timeout(15000)
+    });
+    if (!res.ok) throw new Error(`KV LIST ${prefix} 失败: HTTP ${res.status}`);
+    const data = await res.json();
+    for (const k of data.result || []) {
+      if (k?.name) keys.push(k.name);
+    }
+    cursor = data.result_info?.cursor || '';
+  } while (cursor);
+  return keys;
+}
+
+async function kvBulkPut(entries) {
+  if (!entries.length) return;
+  for (let i = 0; i < entries.length; i += 100) {
+    const chunk = entries.slice(i, i + 100);
+    const res = await fetch(`${kvBaseUrl()}/bulk`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${CF_API_TOKEN}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(chunk),
+      signal: AbortSignal.timeout(30000)
+    });
+    if (!res.ok) {
+      const err = await res.text().catch(() => '');
+      throw new Error(`KV BULK PUT 失败: HTTP ${res.status} ${err.slice(0, 200)}`);
+    }
+  }
+}
+
+// ======================== IP 与 CIDR 工具（与 SubHub 一致） ========================
+function isIPv4(addr) {
+  if (!addr || typeof addr !== 'string') return false;
+  const parts = addr.split('.');
+  return parts.length === 4 && parts.every(p => {
+    const n = Number(p);
+    return !Number.isNaN(n) && n >= 0 && n <= 255 && String(n) === p;
+  });
+}
+
+function isPublicIPv4(addr) {
+  if (!isIPv4(addr)) return false;
+  const [b0, b1, b2] = addr.split('.').map(Number);
+  if (b0 === 0 || b0 === 10 || b0 === 127 || b0 >= 224) return false;
+  if (b0 === 100 && b1 >= 64 && b1 <= 127) return false;
+  if (b0 === 169 && b1 === 254) return false;
+  if (b0 === 172 && b1 >= 16 && b1 <= 31) return false;
+  if (b0 === 192 && (b1 === 168 || (b1 === 0 && (b2 === 0 || b2 === 2)))) return false;
+  if (b0 === 198 && (b1 === 18 || b1 === 19 || (b1 === 51 && b2 === 100))) return false;
+  if (b0 === 203 && b1 === 0 && b2 === 113) return false;
+  return true;
+}
+
+const toIPv4Subnet24 = ip => {
+  const p = ip.split('.');
+  return `${p[0]}.${p[1]}.${p[2]}.0/24`;
+};
+
+function formatIPv6Prefix(groups, count, mask) {
+  let end = count;
+  while (end > 1 && groups[end - 1] === '0') end--;
+  return `${groups.slice(0, end).join(':')}::/${mask}`;
+}
+
+function parseIPv6(rawAddr) {
+  if (!rawAddr || typeof rawAddr !== 'string') return null;
+  const cleaned = rawAddr.replace(/^\[|\]$/g, '').trim().toLowerCase();
+  if (!cleaned.includes(':')) return null;
+  const parts = cleaned.split('::');
+  if (parts.length > 2) return null;
+  const left = parts[0] ? parts[0].split(':') : [];
+  const right = parts.length === 2 && parts[1] ? parts[1].split(':') : [];
+  const isValidHex = seg => /^[0-9a-f]{1,4}$/.test(seg);
+  if (!left.every(isValidHex) || !right.every(isValidHex)) return null;
+  let fullGroups;
+  if (parts.length === 2) {
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    fullGroups = [...left, ...Array(missing).fill('0'), ...right];
+  } else {
+    if (left.length !== 8) return null;
+    fullGroups = left;
+  }
+  const h = fullGroups.map(g => parseInt(g, 16));
+  if (h.every(v => v === 0) || (h.slice(0, 7).every(v => v === 0) && h[7] === 1)) return null;
+  if (h.slice(0, 5).every(v => v === 0) && h[5] === 0xffff) {
+    if (!isPublicIPv4(`${(h[6] >> 8) & 0xff}.${h[6] & 0xff}.${(h[7] >> 8) & 0xff}.${h[7] & 0xff}`)) return null;
+  }
+  if ((h[0] & 0xffc0) === 0xfe80 || (h[0] & 0xfe00) === 0xfc00 || (h[0] & 0xff00) === 0xff00) return null;
+  if ((h[0] === 0x2001 && h[1] === 0xdb8) || (h[0] === 0x100 && h[1] === 0 && h[2] === 0 && h[3] === 0)) return null;
+  const norm = fullGroups.map(g => g.replace(/^0+/, '') || '0');
+  return {
+    ip: cleaned,
+    cidr48: formatIPv6Prefix(norm, 3, 48),
+    cidr64: formatIPv6Prefix(norm, 4, 64)
+  };
+}
+
+function parseItemToAddr(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//') || trimmed.includes('://')) return null;
+  const clean = trimmed.split('#')[0].trim();
+  if (clean.startsWith('[')) {
+    const close = clean.indexOf(']');
+    return close !== -1 ? clean.slice(1, close).trim() : clean;
+  }
+  return (clean.match(/:/g) || []).length === 1 ? clean.split(':')[0].trim() : clean;
+}
+
+function extractIPsAndCIDRs(rawList = []) {
+  const ip4Set = new Set(), ip6Set = new Set();
+  const c4Sets = new Map(), c48Sets = new Map(), c64Sets = new Map();
+  const addSet = (map, key, val) => {
+    let s = map.get(key);
+    if (!s) { s = new Set(); map.set(key, s); }
+    s.add(val);
+  };
+  for (const raw of rawList) {
+    const addr = parseItemToAddr(raw);
+    if (!addr) continue;
+    if (isPublicIPv4(addr)) {
+      ip4Set.add(addr);
+      addSet(c4Sets, toIPv4Subnet24(addr), addr);
+    } else {
+      const v6 = parseIPv6(addr);
+      if (v6) {
+        ip6Set.add(v6.ip);
+        addSet(c48Sets, v6.cidr48, v6.ip);
+        addSet(c64Sets, v6.cidr64, v6.ip);
+      }
+    }
+  }
+  const toObj = map => Object.fromEntries([...map].map(([k, s]) => [k, [...s]]));
+  return {
+    ip4: [...ip4Set], ip6: [...ip6Set],
+    cidr4Map: toObj(c4Sets), cidr48Map: toObj(c48Sets), cidr64Map: toObj(c64Sets)
+  };
+}
+
+function formatStamp(ms, offsetHours = 8) {
+  const t = new Date(ms + offsetHours * 3600000);
+  const p = n => String(n).padStart(2, '0');
+  return `${t.getUTCFullYear()}-${p(t.getUTCMonth() + 1)}-${p(t.getUTCDate())}T${p(t.getUTCHours())}:${p(t.getUTCMinutes())}:${p(t.getUTCSeconds())}+08:00`;
+}
+
+function calcCidrDynamicScore(info, nowMs, roundMs = CIDR_POLICY.roundMs, strengthK = CIDR_POLICY.strengthK) {
+  const P = CIDR_POLICY;
+  const lastMs = Date.parse(info?.last_seen || info?.first_seen || '') || nowMs;
+  const firstMs = Date.parse(info?.first_seen || '') || lastMs;
+  const idleDays = Math.max(0, (nowMs - lastMs) / 86400000);
+  const ageMs = Math.max(0, nowMs - firstMs);
+  const ageDays = ageMs / 86400000;
+  const elapsedRounds = Math.max(1, Math.floor(ageMs / roundMs) + 1);
+  const uniqueCount = info?.unique_ips || (Array.isArray(info?.all_ips) ? info.all_ips.length : 1) || 1;
+  const hits = Math.max(1, info?.hits || 1);
+  const persist = (Math.min(hits, elapsedRounds) + 1) / (elapsedRounds + 2);
+  const breadth = 1 - Math.exp(-uniqueCount / strengthK);
+  const fresh = Math.pow(0.5, idleDays / P.halfLifeDays);
+  const tenure = 1 + (Math.min(ageDays, P.tenureDays) / P.tenureDays) * P.tenureBonus;
+  return 100 * (P.persistWeight * persist + P.breadthWeight * breadth) * fresh * tenure;
+}
+
+function pruneAndRankCidrEntries(dict, nowMs, maxCapacity = Infinity, roundMs = CIDR_POLICY.roundMs, strengthK = CIDR_POLICY.strengthK) {
+  const kept = [];
+  let prunedCount = 0;
+  for (const [cidr, info] of Object.entries(dict || {})) {
+    if (!info) { prunedCount++; continue; }
+    const lastMs = Date.parse(info.last_seen || info.first_seen || '') || nowMs;
+    const hits = Math.max(1, info.hits || 1);
+    if (nowMs - lastMs > CIDR_POLICY.ttlMs) { prunedCount++; continue; }
+    if (hits <= 1 && (nowMs - lastMs > CIDR_POLICY.sandboxMs)) { prunedCount++; continue; }
+    const isProtected = (hits <= 1) && (nowMs - lastMs <= CIDR_POLICY.sandboxMs);
+    const score = calcCidrDynamicScore(info, nowMs, roundMs, strengthK);
+    kept.push({ cidr, info, score, isProtected });
+  }
+  if (kept.length > maxCapacity) {
+    kept.sort((a, b) => (a.isProtected !== b.isProtected ? (a.isProtected ? -1 : 1) : b.score - a.score));
+    prunedCount += kept.length - maxCapacity;
+    kept.length = maxCapacity;
+  }
+  kept.sort((a, b) => b.score - a.score);
+  return { entries: kept.map(x => [x.cidr, x.info]), pruned: prunedCount > 0 };
+}
+
+function mergeCidrDict(targetDict, mapObj, validator, maxIps, maxCapacity, nowIso, nowMs, freshSet = null, roundMs = CIDR_POLICY.roundMs, strengthK = CIDR_POLICY.strengthK) {
+  let changed = false;
+  for (const [cidr, incomingIPs] of Object.entries(mapObj || {})) {
+    if (!validator(cidr.split('/')[0])) continue;
+    const existing = targetDict[cidr];
+    const ipSet = new Set([
+      ...(Array.isArray(existing?.all_ips) ? existing.all_ips : []),
+      ...(Array.isArray(existing?.sample_ips) ? existing.sample_ips : []),
+      ...(incomingIPs || [])
+    ]);
+    const prevUnique = existing ? (existing.unique_ips || 0) : 0;
+    const lastMs = existing ? (Date.parse(existing.last_seen || '') || 0) : 0;
+    const isFresh = !freshSet || (incomingIPs || []).some(ip => freshSet.has(ip));
+    if (!existing) {
+      const allList = [...ipSet].slice(0, maxIps);
+      targetDict[cidr] = { hits: 1, unique_ips: allList.length, sample_ips: allList.slice(0, 5), all_ips: allList, first_seen: nowIso, last_seen: nowIso };
+      changed = true;
+      continue;
+    }
+    const firstMs = Date.parse(existing.first_seen || '') || lastMs || nowMs;
+    const elapsedRounds = Math.max(1, Math.floor(Math.max(0, nowMs - firstMs) / roundMs) + 1);
+    const baseHits = Math.max(1, Math.min(existing.hits || 1, elapsedRounds));
+    const newRound = nowMs - lastMs >= roundMs;
+    const uniqueGrew = ipSet.size > prevUnique;
+    const bump = isFresh && newRound;
+    const needClamp = (existing.hits || 1) > elapsedRounds;
+    if (!uniqueGrew && !bump && !needClamp) continue;
+    const allList = [...ipSet].slice(0, maxIps);
+    targetDict[cidr] = {
+      hits: baseHits + (bump ? 1 : 0),
+      unique_ips: allList.length,
+      sample_ips: allList.slice(0, 5),
+      all_ips: allList,
+      first_seen: existing.first_seen || nowIso,
+      last_seen: (bump || uniqueGrew) ? nowIso : (existing.last_seen || nowIso)
+    };
+    changed = true;
+  }
+  const prunedRes = pruneAndRankCidrEntries(targetDict, nowMs, maxCapacity, roundMs, strengthK);
+  if (prunedRes.pruned) changed = true;
+  return { dict: Object.fromEntries(prunedRes.entries), changed };
+}
+
+// ======================== 订阅源拉取与别名元数据 ========================
+function parseNoteWithOverrides(rawNote = '') {
+  const str = String(rawNote || '').trim();
+  const qIdx = str.indexOf('?');
+  if (qIdx === -1) return { tag: str, ov: {} };
+  const tag = str.slice(0, qIdx).trim();
+  const ov = {};
+  let matched = false;
+  for (const part of str.slice(qIdx + 1).split('&')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    const k = part.slice(0, eq).trim().toLowerCase();
+    const v = part.slice(eq + 1).trim().toLowerCase();
+    const boolVal = (v === '1' || v === 'true') ? true : ((v === '0' || v === 'false') ? false : undefined);
+    if (boolVal === undefined) continue;
+    if (k === 'time' || k === 'ts' || k === 'timestamp') { ov.time = boolVal; matched = true; }
+    else if (k === 'alias' || k === 'meta' || k === 'src') { ov.alias = boolVal; matched = true; }
+    else if (k === 'iptype' || k === 'ipmeta' || k === 'type') { ov.iptype = boolVal; matched = true; }
+    else if (k === 'strip' || k === 'strip_alias') { ov.strip = boolVal; matched = true; }
+  }
+  return matched ? { tag, ov } : { tag: str, ov: {} };
+}
+
+const encodeOverrideMeta = ov => (ov && Object.keys(ov).length) ? (OVERRIDE_SEP + JSON.stringify(ov)) : '';
+
+function attachSourceTag(line, sourceTag, mark = false, ov = null) {
+  const idx = line.indexOf('#');
+  const base = idx === -1 ? line : line.slice(0, idx);
+  const existingNote = idx === -1 ? '' : line.slice(idx + 1).trim();
+  const ovSuffix = encodeOverrideMeta(ov);
+  if (mark) return `${base}#${existingNote}${SOURCE_TAG_SEP}${sourceTag || ''}${ovSuffix}`;
+  if (!sourceTag && !ovSuffix) return line;
+  const showTag = sourceTag && ov?.alias !== false;
+  const noteText = showTag ? (existingNote ? `${existingNote} [${sourceTag}]` : `[${sourceTag}]`) : existingNote;
+  return `${base}#${noteText}${ovSuffix}`;
+}
+
+function dedupeIpItems(items) {
+  const seen = new Set();
+  const out = [];
+  for (const item of items) {
+    const addrPort = item.split('#')[0].trim().toLowerCase();
+    if (!addrPort || seen.has(addrPort)) continue;
+    seen.add(addrPort);
+    out.push(item);
+  }
+  return out;
+}
+
+async function fetchRemoteApis(bestApis, appendSource = true, srcMeta = {}, nowIso = '') {
+  const ipLines = [], nodeLines = [], fresh = new Set();
+  let metaDirty = false;
+  const results = await Promise.allSettled(bestApis.map(async api => {
+    const hashIdx = api.indexOf('#');
+    const rawUrl = hashIdx > -1 ? api.slice(0, hashIdx).trim() : api.trim();
+    const parsedNote = hashIdx > -1 ? parseNoteWithOverrides(api.slice(hashIdx + 1)) : { tag: '', ov: {} };
+    const sourceTag = appendSource ? parsedNote.tag : '';
+    const sourceOv = parsedNote.ov;
+    let targetUrl = rawUrl.replace(/^sub:\/\//i, 'https://');
+    if (!targetUrl.startsWith('http')) targetUrl = 'https://' + targetUrl;
+    const res = await fetch(targetUrl, { headers: { 'User-Agent': 'SubHub-Sync/3.4' }, signal: AbortSignal.timeout(10000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const lines = (await res.text()).split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
+    const norm = lines.filter(l => l && !l.startsWith('#')).sort().join('\n');
+    const h = sha256(norm).slice(0, 12);
+    const prev = srcMeta[rawUrl];
+    const changed = !prev || prev.h !== h;
+    if (changed) {
+      srcMeta[rawUrl] = { h, n: lines.length, c: nowIso };
+      metaDirty = true;
+    }
+    return { rawUrl, lines, sourceTag, sourceOv, changed };
+  }));
+
+  for (let i = 0; i < results.length; i++) {
+    const r = results[i];
+    if (r.status !== 'fulfilled') {
+      console.warn(`⚠️ 拉取订阅源失败 (${bestApis[i]}): ${r.reason?.message || r.reason}`);
+      continue;
+    }
+    const { lines, sourceTag, sourceOv, changed } = r.value;
+    for (const line of lines) {
+      if (line.includes('://')) nodeLines.push(attachSourceTag(line, sourceTag, false, sourceOv));
+      else if (line.includes('.') || line.includes(':')) {
+        ipLines.push(attachSourceTag(line, sourceTag, true, sourceOv));
+        if (changed) {
+          const addr = parseItemToAddr(line);
+          if (addr) fresh.add(addr);
+        }
+      }
+    }
+  }
+  return { ipLines, nodeLines, fresh, metaDirty };
+}
+
+// ======================== SSTP 并发 TLS 探测（Node 原生 node:tls） ========================
+function parseVpngateCsvLine(line) {
+  const cols = [];
+  let cur = '', inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') { cur += '"'; i++; }
+      else inQuotes = !inQuotes;
+    } else if (ch === ',' && !inQuotes) {
+      cols.push(cur); cur = '';
+    } else cur += ch;
+  }
+  cols.push(cur);
+  return cols;
+}
+
+function parseVpngateCandidates(csvText, allowedCountries, maxSessions) {
+  if (!csvText) return [];
+  const allowedSet = new Set(allowedCountries);
+  const seenIp = new Set();
+  const items = [];
+  for (const rawLine of csvText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('*') || line.startsWith('#')) continue;
+    const cols = parseVpngateCsvLine(line);
+    if (cols.length < 8) continue;
+    const hostName = (cols[0] || '').trim();
+    const ip = (cols[1] || '').trim();
+    const cc = (cols[6] || '').trim().toUpperCase();
+    if (!ip || !isPublicIPv4(ip)) continue;
+    if (hostName.toLowerCase().startsWith('public') || ip.startsWith('219.100.37.')) continue;
+    if (!allowedSet.has(cc)) continue;
+    const sessions = parseInt(cols[7], 10);
+    if (Number.isFinite(sessions) && sessions > maxSessions) continue;
+    if (seenIp.has(ip)) continue;
+    seenIp.add(ip);
+    let port = 443;
+    if (cols[14]) {
+      try {
+        const ovpn = Buffer.from(cols[14].trim(), 'base64').toString('utf8');
+        const pm = ovpn.match(/^\s*remote\s+\S+\s+(\d+)/m);
+        if (pm) {
+          const p = parseInt(pm[1], 10);
+          if (p >= 1 && p <= 65535) port = p;
+        }
+      } catch {}
+    }
+    items.push({
+      hostName, ip, port, cc,
+      score: Number(cols[2]) || 0,
+      ping: Number.isFinite(Number(cols[3])) && Number(cols[3]) >= 0 ? Number(cols[3]) : 999,
+      speed: Number(cols[4]) || 0,
+      sessions: Number.isFinite(sessions) ? sessions : 0
+    });
+  }
+  return items;
+}
+
+function selectBalancedCandidates(items, countries, limit) {
+  const buckets = new Map(countries.map(cc => [cc, []]));
+  for (const it of items) buckets.get(it.cc)?.push(it);
+  for (const arr of buckets.values()) {
+    arr.sort((a, b) => ((a.port === 443 ? 0 : 1) - (b.port === 443 ? 0 : 1)) || (b.score - a.score) || (a.ping - b.ping));
+  }
+  const selected = [];
+  const cursors = new Map(countries.map(cc => [cc, 0]));
+  while (selected.length < limit) {
+    let progressed = false;
+    for (const cc of countries) {
+      if (selected.length >= limit) break;
+      const arr = buckets.get(cc);
+      const idx = cursors.get(cc) || 0;
+      if (arr && idx < arr.length) {
+        selected.push(arr[idx]);
+        cursors.set(cc, idx + 1);
+        progressed = true;
+      }
+    }
+    if (!progressed) break;
+  }
+  return selected;
+}
+
+function probeSstpCandidate(candidate, timeoutMs) {
+  return new Promise(resolve => {
+    const t0 = Date.now();
+    const targetPort = candidate.port || 443;
+    let settled = false;
+    let buf = '';
+    const done = res => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { sock.destroy(); } catch {}
+      resolve(res);
+    };
+    const timer = setTimeout(() => done({ ok: false, err: 'timeout' }), timeoutMs);
+    const sock = tls.connect({
+      host: candidate.ip,
+      port: targetPort,
+      rejectUnauthorized: false,
+      timeout: timeoutMs
+    }, () => {
+      const hostHdr = targetPort === 443 ? candidate.ip : `${candidate.ip}:${targetPort}`;
+      const reqHead = Buffer.from(`SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\nHost: ${hostHdr}\r\nContent-Length: 18446744073709551615\r\nSSTPCORRELATIONID: {${crypto.randomUUID()}}\r\n\r\n`);
+      const sstpCtrl = Buffer.from([0x10, 0x01, 0x00, 0x0e, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x06, 0x00, 0x01]);
+      sock.write(Buffer.concat([reqHead, sstpCtrl]));
+    });
+    sock.on('data', chunk => {
+      buf += chunk.toString('utf8');
+      const nl = buf.indexOf('\n');
+      if (nl !== -1) {
+        const statusLine = buf.slice(0, nl).replace(/\r$/, '');
+        if (/^HTTP\/1\.[01]\s+200(?:\s|$)/i.test(statusLine)) {
+          done({
+            ok: true,
+            node: {
+              host: candidate.ip, port: targetPort, user: 'vpn', pass: 'vpn',
+              cc: candidate.cc, ping: candidate.ping, rtt: Math.max(1, Date.now() - t0),
+              speed: candidate.speed, score: candidate.score, sessions: candidate.sessions
+            }
+          });
+        } else {
+          done({ ok: false, err: statusLine || 'non-200' });
+        }
+      }
+    });
+    sock.on('error', e => done({ ok: false, err: e.message }));
+    sock.on('timeout', () => done({ ok: false, err: 'socket_timeout' }));
+    sock.on('end', () => done({ ok: false, err: 'eof' }));
+  });
+}
+
+async function runSstpProbe() {
+  let csvText = '', sourceName = 'vpngate-pool';
+  try {
+    const res = await fetch(DEFAULT_VPNGATE_URL, { headers: { 'User-Agent': 'SubHub-Sync/3.4' }, signal: AbortSignal.timeout(12000) });
+    if (res.ok) csvText = await res.text();
+  } catch {}
+  if (!csvText && DEFAULT_VPNGATE_URL !== FALLBACK_VPNGATE_URL) {
+    try {
+      const res = await fetch(FALLBACK_VPNGATE_URL, { headers: { 'User-Agent': 'SubHub-Sync/3.4' }, signal: AbortSignal.timeout(12000) });
+      if (res.ok) { csvText = await res.text(); sourceName = 'vpngate-iphone'; }
+    } catch {}
+  }
+  if (!csvText) return { alive: [], sourceName, probed: 0, error: 'fetch_failed' };
+  const parsed = parseVpngateCandidates(csvText, DEFAULT_SSTP_COUNTRIES, SSTP_MAX_SESSIONS);
+  const candidates = selectBalancedCandidates(parsed, DEFAULT_SSTP_COUNTRIES, SSTP_PROBE_LIMIT);
+  const alive = [];
+  for (let i = 0; i < candidates.length; i += SSTP_PROBE_CONCURRENCY) {
+    const batch = candidates.slice(i, i + SSTP_PROBE_CONCURRENCY);
+    const results = await Promise.all(batch.map(c => probeSstpCandidate(c, SSTP_PROBE_TIMEOUT_MS)));
+    for (const r of results) if (r.ok && r.node) alive.push(r.node);
+  }
+  alive.sort((a, b) => (b.score - a.score) || (a.rtt - b.rtt));
+  return { alive, sourceName, probed: candidates.length };
+}
+
+// ======================== 主同步流程 ========================
+async function main() {
+  assertCfEnv();
+  const nowMs = Date.now();
+  const nowIso = formatStamp(nowMs, 8);
+  const kvBulkWrites = [];
+  const releaseHashes = fs.existsSync('subhub_hashes.json') ? JSON.parse(fs.readFileSync('subhub_hashes.json', 'utf8')) : {};
+  let releaseChanged = false;
+
+  const writeReleaseAsset = (filename, content) => {
+    const fp = path.join(OUT_DIR, filename);
+    const h = sha256(content);
+    if (FORCE_UPDATE || releaseHashes[filename] !== h) {
+      fs.writeFileSync(fp, content, 'utf8');
+      releaseHashes[filename] = h;
+      releaseChanged = true;
+      return true;
+    }
+    return false;
+  };
+
+  console.log('==> 1. 读取 CF KV 订阅列表与配置...');
+  const subsList = (await kvGetJson('subs_list.json', [{ id: 'default', name: '默认主配置', path: 'sub' }])) || [{ id: 'default', name: '默认主配置', path: 'sub' }];
+  const srcMeta = (await kvGetJson('src_meta.json', {})) || {};
+  let srcMetaDirty = false;
+
+  const allAggregatedIps = [];
+  const allFreshSet = new Set();
+  let anyUpstreamChanged = false;
+
+  for (const sub of subsList) {
+    const isDef = !sub.id || sub.id === 'default';
+    const addKey = isDef ? 'ADD.txt' : `${sub.id}:ADD.txt`;
+    const cfgKey = isDef ? 'config.json' : `${sub.id}:config.json`;
+    const poolKey = isDef ? 'best_ips_pool.txt' : `${sub.id}:best_ips_pool.txt`;
+
+    const [addRaw, cfgJson, oldPoolRaw] = await Promise.all([
+      kvGetText(addKey),
+      kvGetJson(cfgKey, {}),
+      kvGetText(poolKey)
+    ]);
+    const lines = (addRaw || '').split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
+    const bestApis = [], localIps = [];
+    for (const l of lines) {
+      if (/^(sub|https?):\/\//i.test(l)) bestApis.push(l);
+      else if (!l.includes('://')) localIps.push(l);
+    }
+    for (const l of localIps) {
+      const a = parseItemToAddr(l);
+      if (a) allFreshSet.add(a);
+    }
+
+    const appendSource = cfgJson?.优选订阅生成?.追加源别名 !== false;
+    const { ipLines, nodeLines, fresh, metaDirty } = bestApis.length
+      ? await fetchRemoteApis(bestApis, appendSource, srcMeta, nowIso)
+      : { ipLines: [], nodeLines: [], fresh: new Set(), metaDirty: false };
+    if (metaDirty) srcMetaDirty = true;
+    if (fresh.size > 0 || localIps.length > 0) anyUpstreamChanged = true;
+    for (const a of fresh) allFreshSet.add(a);
+
+    const dedupedIps = dedupeIpItems(ipLines);
+    const poolText = [...nodeLines, ...dedupedIps].join('\n');
+    const newPoolHash = sha256(poolText);
+    const oldPoolHash = sha256(oldPoolRaw || '');
+
+    if (FORCE_UPDATE || newPoolHash !== oldPoolHash) {
+      kvBulkWrites.push({ key: poolKey, value: poolText });
+      console.log(`==> [KV 更新] ${poolKey}: ${dedupedIps.length} 条优选 IP, ${nodeLines.length} 条外部节点`);
+    } else {
+      console.log(`==> [KV 跳过] ${poolKey} 内容哈希未变`);
+    }
+    allAggregatedIps.push(...localIps, ...dedupedIps);
+  }
+
+  if (srcMetaDirty) {
+    kvBulkWrites.push({ key: 'src_meta.json', value: JSON.stringify(srcMeta) });
+  }
+
+  console.log('==> 2. 更新 CIDR 热库与永续池...');
+  if (allAggregatedIps.length > 0 && (anyUpstreamChanged || FORCE_UPDATE)) {
+    const ext = extractIPsAndCIDRs(allAggregatedIps);
+    const [g4, raw6, perm4Raw, perm48Raw] = await Promise.all([
+      kvGetJson('global_cidr4.json', {}),
+      kvGetJson('global_cidr6.json', {}),
+      kvGetText(PERM_V4_KEY),
+      kvGetText(PERM_V48_KEY)
+    ]);
+
+    const res4 = mergeCidrDict(g4 || {}, ext.cidr4Map, isPublicIPv4, CIDR_POLICY.v4.maxIps, CIDR_POLICY.v4.maxCapacity, nowIso, nowMs, allFreshSet, CIDR_POLICY.roundMs, CIDR_POLICY.v4.strengthK);
+    if (res4.changed || FORCE_UPDATE) {
+      kvBulkWrites.push({ key: 'global_cidr4.json', value: JSON.stringify(res4.dict) });
+    }
+    writeReleaseAsset('cidr4.txt', Object.keys(res4.dict).join('\n'));
+
+    const g48 = raw6?.v48 || {};
+    const g64 = raw6?.v64 || {};
+    const r48 = mergeCidrDict(g48, ext.cidr48Map, ip => Boolean(parseIPv6(ip)), CIDR_POLICY.v6_48.maxIps, CIDR_POLICY.v6_48.maxCapacity, nowIso, nowMs, allFreshSet, CIDR_POLICY.roundMs, CIDR_POLICY.v6_48.strengthK);
+    const r64 = mergeCidrDict(g64, ext.cidr64Map, ip => Boolean(parseIPv6(ip)), CIDR_POLICY.v6_64.maxIps, CIDR_POLICY.v6_64.maxCapacity, nowIso, nowMs, allFreshSet, CIDR_POLICY.roundMs, CIDR_POLICY.v6_64.strengthK);
+    if (r48.changed || r64.changed || FORCE_UPDATE) {
+      kvBulkWrites.push({ key: 'global_cidr6.json', value: JSON.stringify({ updated_at: nowIso, v48: r48.dict, v64: r64.dict }) });
+    }
+    writeReleaseAsset('cidr48.txt', Object.keys(r48.dict).join('\n'));
+    writeReleaseAsset('cidr64.txt', Object.keys(r64.dict).join('\n'));
+
+    const mergePerm = (existingTxt, incoming) => {
+      const set = new Set((existingTxt || '').split('\n').map(s => s.trim()).filter(Boolean));
+      const before = set.size;
+      for (const line of incoming) {
+        if (set.size >= PERM_MAX_LINES) break;
+        if (line) set.add(line);
+      }
+      return { text: [...set].join('\n'), added: set.size - before };
+    };
+
+    const p4 = mergePerm(perm4Raw, Object.keys(ext.cidr4Map));
+    if (p4.added > 0) kvBulkWrites.push({ key: PERM_V4_KEY, value: p4.text });
+    writeReleaseAsset('ips-v4.txt', p4.text);
+
+    const p48 = mergePerm(perm48Raw, Object.keys(ext.cidr48Map));
+    if (p48.added > 0) kvBulkWrites.push({ key: PERM_V48_KEY, value: p48.text });
+    writeReleaseAsset('perm48.txt', p48.text);
+
+    const groups64 = new Map();
+    for (const c of Object.keys(ext.cidr64Map)) {
+      const g = c.split(':')[0].toLowerCase();
+      if (!groups64.has(g)) groups64.set(g, []);
+      groups64.get(g).push(c);
+    }
+    const existing64Keys = await kvListKeys(PERM_V64_PREFIX);
+    const allPerm64Chunks = [];
+    for (const k of new Set([...existing64Keys, ...[...groups64.keys()].map(g => `${PERM_V64_PREFIX}${g}.txt`)])) {
+      const gName = k.slice(PERM_V64_PREFIX.length, -4);
+      const oldTxt = (await kvGetText(k)) || '';
+      const inc = groups64.get(gName) || [];
+      const merged = mergePerm(oldTxt, inc);
+      if (merged.added > 0) kvBulkWrites.push({ key: k, value: merged.text });
+      if (merged.text) allPerm64Chunks.push(merged.text);
+    }
+    writeReleaseAsset('ips-v6.txt', allPerm64Chunks.join('\n'));
+  }
+
+  console.log('==> 3. 并发探测 SSTP 节点可用性...');
+  const sstpRes = await runSstpProbe();
+  console.log(`==> SSTP 探测完成: 存活 ${sstpRes.alive.length}/${sstpRes.probed}`);
+  if (sstpRes.alive.length > 0) {
+    const oldPool = await kvGetJson(OUTBOUND_POOL_KV_KEY, {});
+    const normAlive = sstpRes.alive.map(n => `${n.host}:${n.port}`).sort().join('\n');
+    const oldAliveList = Array.isArray(oldPool?.pools?.sstp) ? oldPool.pools.sstp : [];
+    const normOld = oldAliveList.map(n => `${n.host}:${n.port}`).sort().join('\n');
+    const poolData = {
+      version: 1,
+      updated: nowMs,
+      source: sstpRes.sourceName,
+      countries: DEFAULT_SSTP_COUNTRIES,
+      pools: { ...(oldPool?.pools || {}), sstp: sstpRes.alive }
+    };
+    if (FORCE_UPDATE || sha256(normAlive) !== sha256(normOld)) {
+      kvBulkWrites.push({ key: OUTBOUND_POOL_KV_KEY, value: JSON.stringify(poolData) });
+      console.log('==> [KV 更新] outbound_pool_v1 存活集合已变化');
+    } else {
+      console.log('==> [KV 跳过] outbound_pool_v1 存活节点集合未变');
+    }
+    const sstpJsonStr = JSON.stringify(poolData, null, 2);
+    writeReleaseAsset('sstp.json', sstpJsonStr);
+  } else {
+    console.warn('⚠️ 本轮 SSTP 探测存活为 0，保留 KV 历史节点池');
+  }
+
+  if (kvBulkWrites.length > 0) {
+    console.log(`==> 4. 批量写入 CF KV (${kvBulkWrites.length} 个键)...`);
+    await kvBulkPut(kvBulkWrites);
+  } else {
+    console.log('==> 4. CF KV 无变更，跳过写入');
+  }
+
+  if (releaseChanged) {
+    fs.writeFileSync(path.join(OUT_DIR, 'subhub_hashes.json'), JSON.stringify(releaseHashes, null, 2));
+    console.log('==> 5. 检测到 Release 资产变化，准备覆盖上传至 [subhub-data]');
+  } else {
+    console.log('==> 5. Release 资产哈希均未变化，跳过上传');
+  }
+  if (process.env.GITHUB_OUTPUT) {
+    fs.appendFileSync(process.env.GITHUB_OUTPUT, `release_changed=${releaseChanged}\n`);
+  }
+}
+
+main().catch(err => {
+  console.error('❌ subhub_sync 执行失败:', err);
+  process.exit(1);
+});
