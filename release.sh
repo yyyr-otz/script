@@ -172,7 +172,7 @@ has_webdav_failure_for() {
 # 将任务中的文件排队加入 WebDAV 并发上传池（严格按 SHA256 变动推送）
 is_nas_pull_task() {
   case "$1" in
-    xray|mosdns5|openlist|argo|aria2) return 0 ;;
+    rules|xray|mosdns4|mosdns5|alist|openlist|argo|aria2|agent|dashboard|gost|wireproxy|dpanel|eooce) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -286,13 +286,14 @@ trigger_nginx_restarts() {
         svcs_to_restart["arcaea"]=1
         ;;
       rules)
+        svcs_to_restart["rules"]=1
         if compgen -G "dist/.rules_changed/*_list.txt" >/dev/null; then
           svcs_to_restart["mosdns5"]=1
         fi
         if compgen -G "dist/.rules_changed/*.dat" >/dev/null; then
           svcs_to_restart["xray"]=1
         fi
-        if [[ -f "dist/.rules_changed/tracker" ]] && ! has_webdav_failure_for "rules" "tracker"; then
+        if [[ -f "dist/.rules_changed/tracker" ]]; then
           svcs_to_restart["aria2"]=1
         fi
         ;;
@@ -404,6 +405,23 @@ sync_release_json() {
       committed_items=$((committed_items + 1))
     fi
   done
+
+  # 1.5 记录待 NAS aria2c 拉取的 rules 变更文件列表到 .pending.rules
+  if [[ -f "dist/.versions/rules" && -d dist/.rules_changed ]]; then
+    local changed_rules=()
+    for rf in dist/.rules_changed/*; do
+      [[ -f "$rf" ]] || continue
+      changed_rules+=("$(basename "$rf")")
+    done
+    if (( ${#changed_rules[@]} > 0 )); then
+      local rules_json
+      rules_json=$(printf '%s\n' "${changed_rules[@]}" | jq -R . | jq -s .)
+      local tmp_pr
+      tmp_pr=$(jq --argjson arr "$rules_json" '.pending.rules = $arr' "$LOCAL_CONFIG")
+      echo "$tmp_pr" > "$LOCAL_CONFIG"
+      committed_items=$((committed_items + 1))
+    fi
+  fi
 
   # 2. 仅提交 WebDAV 上传成功的哈希更新 (.sha256)
   if [[ -d dist/.sha256_updates ]]; then
@@ -926,7 +944,7 @@ main() {
       [[ -f "$flag" ]] || continue
       local fname
       fname=$(basename "$flag")
-      if [[ "$fname" != "tracker" && -f "dist/rules/${fname}" ]]; then
+      if [[ -f "dist/rules/${fname}" ]]; then
         rules_files+=("dist/rules/${fname}")
       fi
     done
