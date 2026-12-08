@@ -1,10 +1,10 @@
-name: SubHub KV Init Backup
+name: SubHub KV 初始化备份
 
 on:
   workflow_dispatch:
     inputs:
       seed_public_release:
-        description: "Also seed public subhub-data Release with CIDR/SSTP/meta files"
+        description: "同时将 CIDR 与 SSTP 数据初始化推送到公开 Release (subhub-data)"
         required: false
         default: "true"
 
@@ -13,14 +13,15 @@ permissions:
 
 jobs:
   init-backup:
+    name: 导出并备份当前 Cloudflare KV
     runs-on: ubuntu-latest
     steps:
-      - name: Setup Node.js
+      - name: 配置 Node.js 环境
         uses: actions/setup-node@v4
         with:
           node-version: "20"
 
-      - name: Export current Cloudflare KV snapshot
+      - name: 导出当前 Cloudflare KV 全量快照
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
@@ -34,7 +35,7 @@ jobs:
           const acc = process.env.CF_ACCOUNT_ID;
           const ns = process.env.CF_KV_NAMESPACE_ID;
           const tok = process.env.CF_API_TOKEN;
-          if (!acc || !ns || !tok) throw new Error('Missing CF_ACCOUNT_ID / CF_KV_NAMESPACE_ID / CF_API_TOKEN');
+          if (!acc || !ns || !tok) throw new Error('缺少环境变量: CF_ACCOUNT_ID / CF_KV_NAMESPACE_ID / CF_API_TOKEN');
 
           const base = `https://api.cloudflare.com/client/v4/accounts/${acc}/storage/kv/namespaces/${ns}`;
           const headers = { Authorization: `Bearer ${tok}` };
@@ -45,13 +46,13 @@ jobs:
             const u = new URL(`${base}/keys`);
             if (cursor) u.searchParams.set('cursor', cursor);
             const r = await fetch(u, { headers });
-            if (!r.ok) throw new Error(`LIST failed: HTTP ${r.status}`);
+            if (!r.ok) throw new Error(`列出 KV 键失败: HTTP ${r.status}`);
             const j = await r.json();
             for (const k of j.result || []) if (k?.name) keys.push(k.name);
             cursor = j.result_info?.cursor || '';
           } while (cursor);
 
-          console.log(`Found ${keys.length} KV keys`);
+          console.log(`共发现 ${keys.length} 个 KV 键，开始导出...`);
           const backup = [];
           for (const key of keys) {
             const r = await fetch(`${base}/values/${encodeURIComponent(key)}`, { headers });
@@ -60,6 +61,7 @@ jobs:
             backup.push({ key, value });
           }
           fs.writeFileSync('kv_snapshot/kv_backup.json', JSON.stringify(backup, null, 2), 'utf8');
+          console.log(`✅ 全量导出完成，共保存 ${backup.length} 个键`);
 
           const byKey = new Map(backup.map(x => [x.key, x.value]));
           const hashes = {};
@@ -93,23 +95,25 @@ jobs:
           }
           if (byKey.has('outbound_pool_v1')) savePub('sstp.json', byKey.get('outbound_pool_v1'));
           fs.writeFileSync('kv_snapshot/public/subhub_hashes.json', JSON.stringify(hashes, null, 2), 'utf8');
+          console.log(`📦 已整理 ${Object.keys(hashes).length} 个公开 Release 资产文件`);
           EOF
 
-      - name: Encrypt full KV backup (safe for public repos)
+      - name: 加密全量 KV 备份（防止公开库泄露敏感信息）
         env:
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
         run: |
           openssl enc -aes-256-cbc -pbkdf2 -salt -in kv_snapshot/kv_backup.json -out kv_snapshot/kv_backup.json.enc -pass env:CF_API_TOKEN
           rm -f kv_snapshot/kv_backup.json
+          echo "🔒 已生成加密备份 kv_backup.json.enc"
 
-      - name: Upload encrypted KV snapshot artifact
+      - name: 上传加密 KV 快照 Artifact
         uses: actions/upload-artifact@v4
         with:
           name: subhub-kv-init-backup
           path: kv_snapshot/kv_backup.json.enc
           retention-days: 90
 
-      - name: Seed public Release (subhub-data) with CIDR/SSTP/meta pools
+      - name: 初始化上传公开池至 Release (subhub-data)
         if: github.event.inputs.seed_public_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -117,7 +121,9 @@ jobs:
         run: |
           if [ -n "$(ls -A kv_snapshot/public 2>/dev/null)" ]; then
             if ! gh release view subhub-data -R "$GH_REPO" >/dev/null 2>&1; then
-              gh release create subhub-data -R "$GH_REPO" --target "${{ github.ref_name }}" --title "SubHub Data Pool" --notes "Initial CIDR & SSTP snapshot from KV"
+              echo "📦 首次创建 Release: subhub-data"
+              gh release create subhub-data -R "$GH_REPO" --target "${{ github.ref_name }}" --title "SubHub 数据池" --notes "从当前 KV 初始化导出的 CIDR、SSTP 与元数据"
             fi
             gh release upload subhub-data kv_snapshot/public/* -R "$GH_REPO" --clobber
+            echo "✅ 公开数据池已初始化上传到 subhub-data"
           fi
