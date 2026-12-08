@@ -670,8 +670,8 @@ run_task() {
     rules)
       echo "==> [rules] 开始全量并发下载规则与数据文件..."
       declare -A files_to_download=(
-        ["ips-v4.txt"]="https://subhubpg1.pages.dev/perm4.txt?token=yyyr"
-        ["ips-v6.txt"]="https://subhubpg1.pages.dev/perm64.txt?token=yyyr"
+        ["ips-v4.txt"]="https://github.com/${GITHUB_REPOSITORY:-$(jq -r '.github_repo // empty' "$LOCAL_CONFIG" 2>/dev/null)}/releases/download/subhub-data/ips-v4.txt"
+        ["ips-v6.txt"]="https://github.com/${GITHUB_REPOSITORY:-$(jq -r '.github_repo // empty' "$LOCAL_CONFIG" 2>/dev/null)}/releases/download/subhub-data/ips-v6.txt"
         ["adaway_domain_list.txt"]="https://raw.githubusercontent.com/NethServer/dns-community-blacklist/master/adaway.dns"
         ["china_domain_list.txt"]="https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/china-list.txt"
         ["cn_domain_list.txt"]="https://raw.githubusercontent.com/Loyalsoldier/domain-list-custom/release/cn.txt"
