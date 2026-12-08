@@ -1,0 +1,67 @@
+name: SubHub 数据同步
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "同步目标 (默认 subhub)"
+        required: false
+        default: "subhub"
+      force_update:
+        description: "忽略哈希强制更新 KV 与 Release"
+        required: false
+        default: "false"
+
+concurrency:
+  group: subhub-data-sync
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    name: 同步优选池、CIDR 与 SSTP
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Node.js 环境
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: 下载上次 Release 哈希记录
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release download subhub-data -R "$GH_REPO" -p "subhub_hashes.json" --clobber 2>/dev/null; then
+            echo "✅ 已加载上次的 subhub_hashes.json"
+          else
+            echo "ℹ️ 未找到历史哈希记录，初始化为空"
+            echo "{}" > subhub_hashes.json
+          fi
+
+      - name: 执行 SubHub KV 与 SSTP 探测同步
+        id: sync
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          FORCE_UPDATE: ${{ github.event.inputs.force_update || 'false' }}
+        run: node subhub_sync.mjs
+
+      - name: 上传变动资产到 GitHub Release (subhub-data)
+        if: steps.sync.outputs.release_changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view subhub-data -R "$GH_REPO" >/dev/null 2>&1; then
+            echo "📦 首次创建 Release: subhub-data"
+            gh release create subhub-data -R "$GH_REPO" --target "${{ github.ref_name }}" --title "SubHub 数据池" --notes "自动同步的 SSTP 节点池、优选 IP 与 CIDR 热库/永续池"
+          fi
+          gh release upload subhub-data dist/subhub/* -R "$GH_REPO" --clobber
+          echo "✅ Release 资产上传完成"
