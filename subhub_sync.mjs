@@ -29,7 +29,18 @@ const TURN_HOST_LIST_URL = (process.env.TURN_HOST_LIST_URL || 'https://raw.githu
 const TURN_PROBE_TIMEOUT_MS = Math.max(1500, Math.min(12000, Number(process.env.TURN_PROBE_TIMEOUT_MS) || 4000));
 const TURN_ENABLE = process.env.TURN_ENABLE !== 'false' && process.env.TURN_ENABLE !== '0';
 const PROXY_ENABLE = process.env.PROXY_ENABLE !== 'false' && process.env.PROXY_ENABLE !== '0';
-const PROXY_COUNTRIES = ((process.env.PROXY_COUNTRIES || 'HK,TW,JP,KR,SG,US,DE,CA,FR,GB,PL').split(/[,\s]+/).map(s => s.trim().toUpperCase()).map(s => s === 'UK' ? 'GB' : s).filter(s => /^[A-Z]{2}$/.test(s)));
+// Proxifly 默认拉取与探测地区列表（可直接增删二字国家码，UK 会自动映射为 GB）
+const DEFAULT_PROXY_COUNTRIES = [
+  'HK', 'TW', 'JP', 'KR', 'SG',
+  'US', 'CA',
+  'DE', 'FR', 'GB', 'PL', 'FI', 'NL',
+  'MY'
+];
+const PROXY_COUNTRIES = (
+  process.env.PROXY_COUNTRIES
+    ? process.env.PROXY_COUNTRIES.split(/[,\s]+/)
+    : DEFAULT_PROXY_COUNTRIES
+).map(s => s.trim().toUpperCase()).map(s => s === 'UK' ? 'GB' : s).filter(s => /^[A-Z]{2}$/.test(s));
 const PROXY_PROBE_TIMEOUT_MS = Math.max(1500, Math.min(10000, Number(process.env.PROXY_PROBE_TIMEOUT_MS) || 3500));
 const PROXY_PROBE_CONCURRENCY = Math.max(20, Math.min(400, Number(process.env.PROXY_PROBE_CONCURRENCY) || 180));
 const PROXY_MAX_PER_COUNTRY = Math.max(0, Number(process.env.PROXY_MAX_PER_COUNTRY) || 0);
