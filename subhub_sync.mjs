@@ -962,6 +962,38 @@ function createStunReader(sock) {
   });
 }
 
+const COUNTRY_NAME_TO_CC = {
+  'united states': 'US', 'united states of america': 'US', 'usa': 'US',
+  'china': 'CN', 'hong kong': 'HK', 'macao': 'MO', 'macau': 'MO', 'taiwan': 'TW',
+  'japan': 'JP', 'south korea': 'KR', 'korea': 'KR', 'republic of korea': 'KR', 'korea, republic of': 'KR',
+  'singapore': 'SG', 'germany': 'DE', 'france': 'FR', 'united kingdom': 'GB', 'uk': 'GB', 'great britain': 'GB',
+  'russia': 'RU', 'russian federation': 'RU', 'netherlands': 'NL', 'the netherlands': 'NL',
+  'canada': 'CA', 'australia': 'AU', 'india': 'IN', 'brazil': 'BR', 'poland': 'PL',
+  'sweden': 'SE', 'finland': 'FI', 'italy': 'IT', 'spain': 'ES', 'switzerland': 'CH',
+  'turkey': 'TR', 'türkiye': 'TR', 'vietnam': 'VN', 'viet nam': 'VN', 'indonesia': 'ID',
+  'thailand': 'TH', 'malaysia': 'MY', 'philippines': 'PH', 'ukraine': 'UA',
+  'czechia': 'CZ', 'czech republic': 'CZ', 'austria': 'AT', 'belgium': 'BE', 'norway': 'NO',
+  'denmark': 'DK', 'ireland': 'IE', 'portugal': 'PT', 'romania': 'RO', 'hungary': 'HU',
+  'greece': 'GR', 'israel': 'IL', 'united arab emirates': 'AE', 'saudi arabia': 'SA',
+  'south africa': 'ZA', 'mexico': 'MX', 'argentina': 'AR', 'chile': 'CL', 'colombia': 'CO',
+  'new zealand': 'NZ', 'kazakhstan': 'KZ', 'luxembourg': 'LU', 'bulgaria': 'BG',
+  'latvia': 'LV', 'lithuania': 'LT', 'estonia': 'EE', 'slovakia': 'SK', 'slovenia': 'SI',
+  'croatia': 'HR', 'serbia': 'RS', 'moldova': 'MD', 'belarus': 'BY', 'georgia': 'GE',
+  'armenia': 'AM', 'azerbaijan': 'AZ', 'pakistan': 'PK', 'bangladesh': 'BD', 'egypt': 'EG',
+  'nigeria': 'NG', 'kenya': 'KE', 'iceland': 'IS', 'cyprus': 'CY', 'malta': 'MT',
+  'peru': 'PE', 'venezuela': 'VE', 'ecuador': 'EC', 'uruguay': 'UY', 'panama': 'PA',
+  'costa rica': 'CR', 'cambodia': 'KH', 'myanmar': 'MM', 'laos': 'LA', 'mongolia': 'MN',
+  'uzbekistan': 'UZ', 'iran': 'IR', 'iraq': 'IQ', 'jordan': 'JO', 'qatar': 'QA',
+  'kuwait': 'KW', 'bahrain': 'BH', 'oman': 'OM', 'morocco': 'MA', 'algeria': 'DZ', 'tunisia': 'TN'
+};
+
+function normalizeCountryCode(val) {
+  const s = String(val || '').trim();
+  if (!s) return '';
+  if (/^[A-Za-z]{2}$/.test(s)) return s.toUpperCase();
+  return COUNTRY_NAME_TO_CC[s.toLowerCase()] || '';
+}
+
 function parseTurnCandidateLine(raw) {
   let s = String(raw || '').trim();
   if (!s || s.startsWith('#') || s.startsWith('//')) return null;
@@ -1173,13 +1205,14 @@ async function probeTurnTcpCandidate(cand, verifyIp, verifyHost, timeoutMs) {
         let cc = '';
         try {
           const j = JSON.parse(body);
-          cc = String(j?.location?.country_code || j?.country || '').trim().toUpperCase();
+          cc = normalizeCountryCode(j?.location?.country_code || j?.country_code || j?.location?.country || j?.country);
         } catch {
-          const m = body.match(/"country_code"\s*:\s*"([A-Z]{2})"/i) || body.match(/^loc=([A-Z]{2})$/m);
-          if (m) cc = m[1].toUpperCase();
+          const m = body.match(/"country_code"\s*:\s*"([A-Z]{2})"/i)
+            || body.match(/"country"\s*:\s*"([^"]+)"/i)
+            || body.match(/^loc=([A-Z]{2})$/m);
+          if (m) cc = normalizeCountryCode(m[1]);
         }
-        const validCc = /^[A-Z]{2}$/.test(cc) ? cc : '';
-        resolve({ cc: validCc, geoDiag: validCc ? '' : `${head.split('\r\n')[0]} | ${body.replace(/\s+/g, ' ').slice(0, 100)}` });
+        resolve({ cc, geoDiag: cc ? '' : `${head.split('\r\n')[0]} | ${body.replace(/\s+/g, ' ').slice(0, 100)}` });
       });
       tsock.on('error', err => { clearTimeout(t); reject(err); });
     });
