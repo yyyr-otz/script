@@ -28,6 +28,11 @@ const TURN_IPV4_LIST_URL = (process.env.TURN_IPV4_LIST_URL || 'https://raw.githu
 const TURN_HOST_LIST_URL = (process.env.TURN_HOST_LIST_URL || 'https://raw.githubusercontent.com/pradt2/always-online-stun/master/valid_hosts_tcp.txt').trim();
 const TURN_PROBE_TIMEOUT_MS = Math.max(1500, Math.min(12000, Number(process.env.TURN_PROBE_TIMEOUT_MS) || 4000));
 const TURN_ENABLE = process.env.TURN_ENABLE !== 'false' && process.env.TURN_ENABLE !== '0';
+const PROXY_ENABLE = process.env.PROXY_ENABLE !== 'false' && process.env.PROXY_ENABLE !== '0';
+const PROXY_COUNTRIES = ((process.env.PROXY_COUNTRIES || 'HK,TW,JP,KR,SG,US,DE,CA,FR,GB,PL').split(/[,\s]+/).map(s => s.trim().toUpperCase()).map(s => s === 'UK' ? 'GB' : s).filter(s => /^[A-Z]{2}$/.test(s)));
+const PROXY_PROBE_TIMEOUT_MS = Math.max(1500, Math.min(10000, Number(process.env.PROXY_PROBE_TIMEOUT_MS) || 3500));
+const PROXY_PROBE_CONCURRENCY = Math.max(20, Math.min(400, Number(process.env.PROXY_PROBE_CONCURRENCY) || 180));
+const PROXY_MAX_PER_COUNTRY = Math.max(0, Number(process.env.PROXY_MAX_PER_COUNTRY) || 0);
 
 const HOT_POOL_MAX_V4 = 2000;
 const HOT_POOL_MAX_V48 = 1000;
@@ -1372,6 +1377,371 @@ function printTurnProbeReport(turnRes) {
   }
 }
 
+
+// ======================== Proxifly 代理池探测 (HTTP / HTTPS / SOCKS5) ========================
+function parseProxiflyUrlLine(raw, cc) {
+  const s = String(raw || '').trim();
+  if (!s || s.startsWith('#')) return null;
+  let u;
+  try { u = new URL(s); } catch { return null; }
+  const proto = u.protocol.replace(':', '').toLowerCase();
+  if (proto === 'socks4' || proto === 'socks4a') return null; // 过滤掉 socks4
+  if (proto !== 'http' && proto !== 'https' && proto !== 'socks5') return null;
+  const host = u.hostname.replace(/^\[|\]$/g, '').trim();
+  if (!host || !isPublicIPv4(host)) return null;
+  const port = Number(u.port) || (proto === 'https' ? 443 : (proto === 'http' ? 80 : 1080));
+  if (!(port >= 1 && port <= 65535)) return null;
+  return {
+    proto,
+    host,
+    port,
+    user: decodeURIComponent(u.username || ''),
+    pass: decodeURIComponent(u.password || ''),
+    cc: String(cc || '').toUpperCase()
+  };
+}
+
+async function fetchProxiflyCandidates(oldPools = {}) {
+  const seen = new Set();
+  const list = [];
+  let rawTotal = 0;
+  let socks4Filtered = 0;
+  const addItem = item => {
+    if (!item?.host) return;
+    const key = `${item.proto}://${item.host}:${item.port}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    list.push(item);
+  };
+
+  await Promise.all(PROXY_COUNTRIES.map(async cc => {
+    const urls = [
+      `https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/${cc}/data.txt`,
+      `https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/${cc}/data.txt`
+    ];
+    let body = '';
+    for (const url of urls) {
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+        if (res.ok) { body = await res.text(); break; }
+      } catch {}
+    }
+    if (!body) return;
+    for (const line of body.split(/\r?\n/)) {
+      const s = line.trim();
+      if (!s || s.startsWith('#')) continue;
+      rawTotal++;
+      if (/^socks4a?:\/\//i.test(s)) { socks4Filtered++; continue; }
+      const parsed = parseProxiflyUrlLine(s, cc);
+      if (parsed) addItem(parsed);
+    }
+  }));
+
+  let reprobed = 0;
+  for (const proto of ['http', 'https', 'socks5']) {
+    const arr = Array.isArray(oldPools?.[proto]) ? oldPools[proto] : [];
+    for (const prev of arr) {
+      if (!prev?.host || !isPublicIPv4(prev.host)) continue;
+      const cc = String(prev.cc || '').toUpperCase();
+      if (PROXY_COUNTRIES.length && !PROXY_COUNTRIES.includes(cc)) continue;
+      const key = `${proto}://${prev.host}:${prev.port}`;
+      if (!seen.has(key)) {
+        reprobed++;
+        addItem({ proto, host: prev.host, port: Number(prev.port), user: prev.user || '', pass: prev.pass || '', cc });
+      }
+    }
+  }
+  return { list, rawTotal, socks4Filtered, reprobed };
+}
+
+function connectTlsWithTimeout(host, port, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const sock = tls.connect({ host, port, rejectUnauthorized: false }, () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(sock);
+    });
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch {}
+      reject(new Error('timeout'));
+    }, timeoutMs);
+    sock.on('error', err => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+async function probeHttpProxyCandidate(cand, targetIp, timeoutMs) {
+  const t0 = Date.now();
+  let sock = null;
+  try {
+    sock = cand.proto === 'https'
+      ? await connectTlsWithTimeout(cand.host, cand.port, timeoutMs)
+      : await connectTcpWithTimeout(cand.host, cand.port, timeoutMs);
+    const authHdr = (cand.user || cand.pass)
+      ? `Proxy-Authorization: Basic ${Buffer.from(`${cand.user}:${cand.pass}`).toString('base64')}\r\n`
+      : '';
+    sock.write(`CONNECT ${targetIp}:443 HTTP/1.1\r\nHost: ${targetIp}:443\r\n${authHdr}Proxy-Connection: keep-alive\r\n\r\n`);
+    const head = await new Promise((resolve, reject) => {
+      let buf = '';
+      const t = setTimeout(() => reject(new Error('timeout')), timeoutMs);
+      const onData = chunk => {
+        buf += chunk.toString('utf8');
+        const idx = buf.indexOf('\r\n\r\n');
+        if (idx !== -1) {
+          clearTimeout(t);
+          sock.off('data', onData);
+          resolve(buf.slice(0, idx));
+        } else if (buf.length > 4096) {
+          clearTimeout(t);
+          sock.off('data', onData);
+          reject(new Error('bad_http_head'));
+        }
+      };
+      sock.on('data', onData);
+      sock.once('error', err => { clearTimeout(t); reject(err); });
+      sock.once('end', () => { clearTimeout(t); reject(new Error('eof')); });
+    });
+    const statusLine = head.split('\r\n')[0] || '';
+    const m = statusLine.match(/^HTTP\/1\.[01]\s+(\d{3})/i);
+    if (!m) { try { sock.destroy(); } catch {} return { ok: false, err: 'non_http' }; }
+    if (m[1] !== '200') { try { sock.destroy(); } catch {} return { ok: false, err: `http_${m[1]}` }; }
+    try { sock.destroy(); } catch {}
+    const node = { host: cand.host, port: cand.port, cc: cand.cc, rtt: Math.max(1, Date.now() - t0) };
+    if (cand.user || cand.pass) { node.user = cand.user; node.pass = cand.pass; }
+    return { ok: true, node };
+  } catch (e) {
+    try { sock?.destroy(); } catch {}
+    return { ok: false, err: e?.code || e?.message || 'error' };
+  }
+}
+
+async function probeSocks5Candidate(cand, targetIp, timeoutMs) {
+  const t0 = Date.now();
+  let sock = null;
+  try {
+    sock = await connectTcpWithTimeout(cand.host, cand.port, timeoutMs);
+    let buf = Buffer.alloc(0);
+    let waiter = null;
+    const readBytes = (n, ms) => new Promise((res, rej) => {
+      const check = () => {
+        if (buf.length >= n) {
+          const out = buf.subarray(0, n);
+          buf = buf.subarray(n);
+          const w = waiter; waiter = null;
+          if (w) clearTimeout(w.t);
+          res(out);
+          return true;
+        }
+        return false;
+      };
+      const t = setTimeout(() => { waiter = null; rej(new Error('timeout')); }, ms);
+      waiter = { check, rej, t };
+      check();
+    });
+    sock.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      if (waiter) waiter.check();
+    });
+    sock.once('error', err => { if (waiter) { const w = waiter; waiter = null; clearTimeout(w.t); w.rej(err); } });
+    sock.once('end', () => { if (waiter) { const w = waiter; waiter = null; clearTimeout(w.t); w.rej(new Error('eof')); } });
+
+    const hasAuth = Boolean(cand.user || cand.pass);
+    sock.write(hasAuth ? Buffer.from([5, 2, 0, 2]) : Buffer.from([5, 1, 0]));
+    const greet = await readBytes(2, timeoutMs);
+    if (greet[0] !== 5) { try { sock.destroy(); } catch {} return { ok: false, err: 'non_socks5' }; }
+    if (greet[1] === 2) {
+      if (!hasAuth) { try { sock.destroy(); } catch {} return { ok: false, err: 'auth_required' }; }
+      const u = Buffer.from(cand.user);
+      const p = Buffer.from(cand.pass);
+      sock.write(Buffer.concat([Buffer.from([1, u.length]), u, Buffer.from([p.length]), p]));
+      const ares = await readBytes(2, timeoutMs);
+      if (ares[1] !== 0) { try { sock.destroy(); } catch {} return { ok: false, err: 'auth_failed' }; }
+    } else if (greet[1] !== 0) {
+      try { sock.destroy(); } catch {}
+      return { ok: false, err: `socks_method_${greet[1]}` };
+    }
+
+    const ipParts = targetIp.split('.').map(Number);
+    const req = Buffer.from([5, 1, 0, 1, ipParts[0], ipParts[1], ipParts[2], ipParts[3], 1, 187]); // 443 = 0x01BB
+    sock.write(req);
+    const rep = await readBytes(4, timeoutMs);
+    if (rep[0] !== 5 || rep[1] !== 0) {
+      try { sock.destroy(); } catch {}
+      return { ok: false, err: `socks_rep_${rep[1]}` };
+    }
+    try { sock.destroy(); } catch {}
+    const node = { host: cand.host, port: cand.port, cc: cand.cc, rtt: Math.max(1, Date.now() - t0) };
+    if (cand.user || cand.pass) { node.user = cand.user; node.pass = cand.pass; }
+    return { ok: true, node };
+  } catch (e) {
+    try { sock?.destroy(); } catch {}
+    return { ok: false, err: e?.code || e?.message || 'error' };
+  }
+}
+
+async function runProxiflyProbe(oldPools = {}) {
+  const { list, rawTotal, socks4Filtered, reprobed } = await fetchProxiflyCandidates(oldPools);
+  const aliveByProto = { http: [], https: [], socks5: [] };
+  const statsByProto = {
+    http: { probed: 0, alive: 0, kept: 0 },
+    https: { probed: 0, alive: 0, kept: 0 },
+    socks5: { probed: 0, alive: 0, kept: 0 }
+  };
+  const failReasons = new Map();
+  if (!list.length) return { aliveByProto, statsByProto, rawTotal, socks4Filtered, reprobed, probed: 0, failReasons };
+
+  const targetIp = '1.1.1.1';
+  const classifyProxyErr = err => {
+    const m = String(err || '');
+    if (/timeout/i.test(m)) return '超时 (timeout)';
+    if (/ECONNREFUSED/i.test(m)) return '连接被拒绝 (ECONNREFUSED)';
+    if (/auth_required|http_407|auth_failed/i.test(m)) return '需要认证 (407/Auth)';
+    if (/http_\d+/i.test(m)) return `HTTP拒绝 (${m})`;
+    if (/socks_rep_\d+/i.test(m)) return `SOCKS拒绝 (${m})`;
+    if (/eof|ECONNRESET|non_http|non_socks5|bad_http/i.test(m)) return '协议异常/连接重置';
+    return m.slice(0, 30) || '未知错误';
+  };
+
+  let cursor = 0;
+  const workerCount = Math.min(PROXY_PROBE_CONCURRENCY, list.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (cursor < list.length) {
+      const cand = list[cursor++];
+      statsByProto[cand.proto].probed++;
+      const r = cand.proto === 'socks5'
+        ? await probeSocks5Candidate(cand, targetIp, PROXY_PROBE_TIMEOUT_MS)
+        : await probeHttpProxyCandidate(cand, targetIp, PROXY_PROBE_TIMEOUT_MS);
+      if (r.ok && r.node) {
+        statsByProto[cand.proto].alive++;
+        aliveByProto[cand.proto].push(r.node);
+      } else {
+        const reason = classifyProxyErr(r.err);
+        let entry = failReasons.get(reason);
+        if (!entry) { entry = { count: 0, samples: [] }; failReasons.set(reason, entry); }
+        entry.count++;
+        if (entry.samples.length < 3) entry.samples.push(`${cand.proto}://${cand.host}:${cand.port}`);
+      }
+    }
+  }));
+
+  // 全量保留存活节点（仅当显式设置 PROXY_MAX_PER_COUNTRY > 0 时裁剪），并统计 Actions 探测延迟
+  for (const proto of ['http', 'https', 'socks5']) {
+    aliveByProto[proto].sort((a, b) => a.rtt - b.rtt);
+    if (PROXY_MAX_PER_COUNTRY > 0) {
+      const byCc = new Map();
+      const capped = [];
+      for (const n of aliveByProto[proto]) {
+        const c = (byCc.get(n.cc) || 0) + 1;
+        if (c <= PROXY_MAX_PER_COUNTRY) {
+          byCc.set(n.cc, c);
+          capped.push(n);
+        }
+      }
+      aliveByProto[proto] = capped;
+    }
+    const arr = aliveByProto[proto];
+    statsByProto[proto].kept = arr.length;
+    if (arr.length > 0) {
+      const rtts = arr.map(n => n.rtt);
+      const sum = rtts.reduce((a, b) => a + b, 0);
+      statsByProto[proto].minRtt = rtts[0];
+      statsByProto[proto].avgRtt = Math.round(sum / arr.length);
+      statsByProto[proto].maxRtt = rtts[rtts.length - 1];
+    }
+  }
+
+  return { aliveByProto, statsByProto, rawTotal, socks4Filtered, reprobed, probed: list.length, failReasons };
+}
+
+function printProxiflyProbeReport(proxyRes) {
+  const { aliveByProto, statsByProto, probed, failReasons } = proxyRes;
+  const totalAlive = statsByProto.http.alive + statsByProto.https.alive + statsByProto.socks5.alive;
+  const totalKept = statsByProto.http.kept + statsByProto.https.kept + statsByProto.socks5.kept;
+  const failedTotal = Math.max(0, probed - totalAlive);
+  const visLen = s => [...String(s)].reduce((n, ch) => n + (/[\u2E80-\u9FFF\uFF00-\uFFEF]/.test(ch) ? 2 : 1), 0);
+  const pad = (s, w) => { const str = String(s); return str + ' '.repeat(Math.max(0, w - visLen(str))); };
+
+  const fmtRtt = st => st.kept ? `${st.minRtt}/${st.avgRtt}/${st.maxRtt}` : '-';
+  console.log('  ┌──────────┬────────┬────────┬──────────────────┬──────────────────────────────────────┐');
+  console.log('  │ 代理类型 │ 候选   │ 存活   │ 延迟 min/avg/max │ 地区分布                             │');
+  console.log('  ├──────────┼────────┼────────┼──────────────────┼──────────────────────────────────────┤');
+  for (const proto of ['http', 'https', 'socks5']) {
+    const st = statsByProto[proto];
+    const ccMap = {};
+    for (const n of aliveByProto[proto]) ccMap[n.cc] = (ccMap[n.cc] || 0) + 1;
+    const ccStr = Object.entries(ccMap).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k}:${v}`).join(' ') || '无';
+    console.log(`  │ ${pad(proto.toUpperCase(), 8)} │ ${pad(st.probed, 6)} │ ${pad(st.kept, 6)} │ ${pad(fmtRtt(st), 16)} │ ${pad(ccStr.slice(0, 36), 36)} │`);
+  }
+  console.log('  └──────────┴────────┴────────┴──────────────────┴──────────────────────────────────────┘');
+
+  const sortedFails = [...(failReasons || new Map()).entries()].sort((a, b) => b[1].count - a[1].count);
+  if (sortedFails.length > 0) {
+    console.log('  ┌──────────────────────────────────┬──────┬────────┬─────────────────────────────────────────────┐');
+    console.log('  │ 代理失败原因                     │ 数量 │ 占比   │ 示例节点                                    │');
+    console.log('  ├──────────────────────────────────┼──────┼────────┼─────────────────────────────────────────────┤');
+    for (const [reason, info] of sortedFails.slice(0, 8)) {
+      const pct = failedTotal ? `${((info.count / failedTotal) * 100).toFixed(1)}%` : '0.0%';
+      console.log(`  │ ${pad(reason, 32)} │ ${pad(info.count, 4)} │ ${pad(pct, 6)} │ ${pad(info.samples.join(', ').slice(0, 43), 43)} │`);
+    }
+    console.log('  └──────────────────────────────────┴──────┴────────┴─────────────────────────────────────────────┘');
+  }
+
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    const md = [
+      '### Proxifly 代理池探测统计',
+      '',
+      `> 候选总数: **${probed}** (已过滤 socks4: **${proxyRes.socks4Filtered}**) | 存活全量入池: **${totalKept}**`,
+      '',
+      '| 代理类型 | 候选 | 存活 | 延迟 min/avg/max (ms) | 地区分布 |',
+      '| --- | ---: | ---: | --- | --- |'
+    ];
+    for (const proto of ['http', 'https', 'socks5']) {
+      const st = statsByProto[proto];
+      const ccMap = {};
+      for (const n of aliveByProto[proto]) ccMap[n.cc] = (ccMap[n.cc] || 0) + 1;
+      const ccStr = Object.entries(ccMap).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k}:${v}`).join(' ') || '无';
+      md.push(`| ${proto.toUpperCase()} | ${st.probed} | ${st.kept} | ${fmtRtt(st)} | ${ccStr} |`);
+    }
+    md.push('');
+    try { fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md.join('\n') + '\n', 'utf8'); } catch {}
+  }
+}
+
+function formatOutboundPoolReleaseJson(poolData) {
+  const lines = [
+    '{',
+    `  "version": ${JSON.stringify(poolData.version)},`,
+    `  "updated": ${JSON.stringify(poolData.updated)},`,
+    `  "source": ${JSON.stringify(poolData.source)},`,
+    `  "countries": ${JSON.stringify(poolData.countries)},`,
+    '  "pools": {'
+  ];
+  const entries = Object.entries(poolData.pools || {});
+  entries.forEach(([proto, arr], idx) => {
+    const comma = idx < entries.length - 1 ? ',' : '';
+    if (!Array.isArray(arr) || arr.length === 0) {
+      lines.push(`    ${JSON.stringify(proto)}: []${comma}`);
+    } else {
+      lines.push(`    ${JSON.stringify(proto)}: [`);
+      arr.forEach((item, i) => {
+        const itemComma = i < arr.length - 1 ? ',' : '';
+        lines.push(`      ${JSON.stringify(item)}${itemComma}`);
+      });
+      lines.push(`    ]${comma}`);
+    }
+  });
+  lines.push('  }', '}');
+  return lines.join('\n');
+}
+
 // ======================== 主同步流程 ========================
 async function main() {
   assertCfEnv();
@@ -1609,21 +1979,53 @@ async function main() {
     }
   }
 
-  if (nextSstpList.length > 0 || nextTurnList.length > 0) {
+  let nextHttpList = Array.isArray(oldPool?.pools?.http) ? oldPool.pools.http : [];
+  let nextHttpsList = Array.isArray(oldPool?.pools?.https) ? oldPool.pools.https : [];
+  let nextSocks5List = Array.isArray(oldPool?.pools?.socks5) ? oldPool.pools.socks5 : [];
+  if (PROXY_ENABLE) {
+    console.log(`  🔍 开始并发探测 Proxifly 代理 (${PROXY_COUNTRIES.join(',')}, 过滤 socks4)...`);
+    const proxyRes = await runProxiflyProbe(oldPool?.pools || {});
+    const totalAlive = proxyRes.statsByProto.http.alive + proxyRes.statsByProto.https.alive + proxyRes.statsByProto.socks5.alive;
+    const totalKept = proxyRes.statsByProto.http.kept + proxyRes.statsByProto.https.kept + proxyRes.statsByProto.socks5.kept;
+    console.log(`  📡 Proxifly 探测完成: 原始 ${proxyRes.rawTotal} 条 (过滤 socks4=${proxyRes.socks4Filtered}) -> 实测 ${proxyRes.probed} -> 存活全量入池 ${totalKept}`);
+    printProxiflyProbeReport(proxyRes);
+    const checkProtoUpdate = (proto, nextArr, oldArr) => {
+      if (nextArr.length === 0) return oldArr;
+      const oldSet = new Set(oldArr.map(n => `${n.host}:${n.port}`));
+      const newSet = new Set(nextArr.map(n => `${n.host}:${n.port}`));
+      if (FORCE_UPDATE || sha256([...newSet].sort().join('\n')) !== sha256([...oldSet].sort().join('\n'))) {
+        poolDirty = true;
+      }
+      return nextArr;
+    };
+    nextHttpList = checkProtoUpdate('http', proxyRes.aliveByProto.http, nextHttpList);
+    nextHttpsList = checkProtoUpdate('https', proxyRes.aliveByProto.https, nextHttpsList);
+    nextSocks5List = checkProtoUpdate('socks5', proxyRes.aliveByProto.socks5, nextSocks5List);
+  }
+
+  if (nextSstpList.length > 0 || nextTurnList.length > 0 || nextHttpList.length > 0 || nextHttpsList.length > 0 || nextSocks5List.length > 0) {
     const poolData = {
       version: 1,
       updated: nowMs,
       source: nextSstpSource,
       countries: DEFAULT_SSTP_COUNTRIES,
-      pools: { ...(oldPool?.pools || {}), sstp: nextSstpList, turn: nextTurnList }
+      pools: {
+        ...(oldPool?.pools || {}),
+        sstp: nextSstpList,
+        turn: nextTurnList,
+        http: nextHttpList,
+        https: nextHttpsList,
+        socks5: nextSocks5List
+      }
     };
+    const statLabel = `SSTP=${nextSstpList.length}, TURN=${nextTurnList.length}, HTTP=${nextHttpList.length}, HTTPS=${nextHttpsList.length}, SOCKS5=${nextSocks5List.length}`;
     if (poolDirty || FORCE_UPDATE) {
       kvBulkWrites.push({ key: OUTBOUND_POOL_KV_KEY, value: JSON.stringify(poolData) });
-      console.log(`  ✅ [KV 更新] outbounds_pool.json (SSTP=${nextSstpList.length}, TURN=${nextTurnList.length})`);
+      console.log(`  ✅ [KV 更新] outbounds_pool.json (${statLabel})`);
     } else {
-      console.log(`  ⏭️ [KV 跳过] outbounds_pool.json 未变 (SSTP=${nextSstpList.length}, TURN=${nextTurnList.length})`);
+      console.log(`  ⏭️ [KV 跳过] outbounds_pool.json 未变 (${statLabel})`);
     }
-    writeReleaseAsset('outbounds_pool.json', JSON.stringify(poolData, null, 2));
+    writeReleaseAsset('outbounds_pool.json', formatOutboundPoolReleaseJson(poolData));
   }
 
   if (srcMetaDirty) {
