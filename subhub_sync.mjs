@@ -14,12 +14,12 @@ const OUT_DIR = path.resolve('dist/subhub');
 fs.mkdirSync(OUT_DIR, { recursive: true });
 
 const OUTBOUND_POOL_KV_KEY = 'sstp_pool.json';
-const DEFAULT_VPNGATE_URL = (process.env.VPNGATE_URL || 'https://raw.githubusercontent.com/svg8bit/vpngate-pool/refs/heads/main/servers.csv').trim();
-const FALLBACK_VPNGATE_URL = 'https://www.vpngate.net/api/iphone/';
+const DEFAULT_VPNGATE_URL = (process.env.VPNGATE_URL || 'https://www.vpngate.net/api/iphone/').trim();
+const FALLBACK_VPNGATE_URL = 'https://raw.githubusercontent.com/svg8bit/vpngate-pool/refs/heads/main/servers.csv';
 const DEFAULT_SSTP_COUNTRIES = ((process.env.SSTP_COUNTRIES || 'JP,KR,US').split(/[,\s]+/).map(s => s.trim().toUpperCase()).filter(s => /^[A-Z]{2}$/.test(s)));
 const SSTP_MAX_SESSIONS = Math.max(1, Number(process.env.SSTP_MAX_SESSIONS) || 40);
-const SSTP_PROBE_LIMIT = Math.max(1, Math.min(60, Number(process.env.SSTP_PROBE_LIMIT) || 36));
-const SSTP_PROBE_CONCURRENCY = Math.max(1, Math.min(20, Number(process.env.SSTP_PROBE_CONCURRENCY) || 8));
+const SSTP_PROBE_LIMIT = Math.max(0, Number(process.env.SSTP_PROBE_LIMIT) || 0);
+const SSTP_PROBE_CONCURRENCY = Math.max(0, Number(process.env.SSTP_PROBE_CONCURRENCY) || 0);
 const SSTP_PROBE_TIMEOUT_MS = Math.max(1000, Math.min(10000, Number(process.env.SSTP_PROBE_TIMEOUT_MS) || 3500));
 
 const HOT_POOL_MAX_V4 = 2000;
@@ -137,7 +137,7 @@ function isPublicIPv4(addr) {
   if (b0 === 198 && (b1 === 18 || b1 === 19 || (b1 === 51 && b2 === 100))) return false;
   if (b0 === 203 && b1 === 0 && b2 === 113) return false;
   return true;
-}
+  }
 
 const toIPv4Subnet24 = ip => {
   const p = ip.split('.');
@@ -454,6 +454,7 @@ function parseVpngateCandidates(csvText, allowedCountries, maxSessions) {
     if (cols[14]) {
       try {
         const ovpn = Buffer.from(cols[14].trim(), 'base64').toString('utf8');
+        if (/^\s*proto\s+udp/im.test(ovpn) && !/^\s*proto\s+tcp/im.test(ovpn)) continue;
         const pm = ovpn.match(/^\s*remote\s+\S+\s+(\d+)/m);
         if (pm) {
           const p = parseInt(pm[1], 10);
@@ -472,15 +473,16 @@ function parseVpngateCandidates(csvText, allowedCountries, maxSessions) {
   return items;
 }
 
-function selectBalancedCandidates(items, countries, limit) {
+function selectBalancedCandidates(items, countries, limit = 0) {
   const buckets = new Map(countries.map(cc => [cc, []]));
   for (const it of items) buckets.get(it.cc)?.push(it);
   for (const arr of buckets.values()) {
     arr.sort((a, b) => ((a.port === 443 ? 0 : 1) - (b.port === 443 ? 0 : 1)) || (b.score - a.score) || (a.ping - b.ping));
   }
+  const maxCount = limit > 0 ? limit : items.length;
   const selected = [];
   const cursors = new Map(countries.map(cc => [cc, 0]));
-  while (selected.length < limit) {
+  while (selected.length < maxCount) {
     let progressed = false;
     for (const cc of countries) {
       if (selected.length >= limit) break;
@@ -547,33 +549,99 @@ function probeSstpCandidate(candidate, timeoutMs) {
   });
 }
 
-async function fetchSstpCsv() {
-  let csvText = '', sourceName = 'vpngate-pool';
-  try {
-    const res = await fetch(DEFAULT_VPNGATE_URL, { headers: { 'User-Agent': 'SubHub-Sync/3.4' }, signal: AbortSignal.timeout(12000) });
-    if (res.ok) csvText = await res.text();
-  } catch {}
-  if (!csvText && DEFAULT_VPNGATE_URL !== FALLBACK_VPNGATE_URL) {
+function isCompleteVpngateCsv(text, requireEofMarker = false) {
+  if (!text) return false;
+  const lines = text.trim().split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  if (lines.length < 5) return false;
+  if (requireEofMarker) {
+    const lastLine = lines[lines.length - 1];
+    if (!lastLine.startsWith('*')) return false;
+  }
+  return true;
+}
+
+async function fetchCsvWithRetries(url, { retries = 3, timeoutMs = 40000, requireEofMarker = false, label = url } = {}) {
+  for (let attempt = 1; attempt <= retries; attempt++) {
     try {
-      const res = await fetch(FALLBACK_VPNGATE_URL, { headers: { 'User-Agent': 'SubHub-Sync/3.4' }, signal: AbortSignal.timeout(12000) });
-      if (res.ok) { csvText = await res.text(); sourceName = 'vpngate-iphone'; }
-    } catch {}
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'SubHub-Sync/3.4' },
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (res.ok) {
+        const text = await res.text();
+        if (isCompleteVpngateCsv(text, requireEofMarker)) return text;
+        console.warn(`  ⚠️ [${label}] 第 ${attempt}/${retries} 次拉取不完整 (缺少末尾 * 完结标记或行数过少)`);
+      } else {
+        console.warn(`  ⚠️ [${label}] 第 ${attempt}/${retries} 次返回 HTTP ${res.status}`);
+      }
+    } catch (e) {
+      console.warn(`  ⚠️ [${label}] 第 ${attempt}/${retries} 次拉取失败: ${e?.message || e}`);
+    }
+    if (attempt < retries) await new Promise(r => setTimeout(r, 2000 * attempt));
+  }
+  return '';
+}
+
+async function fetchSstpCsv() {
+  const isOfficialPrimary = /vpngate\.net\/api\/iphone/i.test(DEFAULT_VPNGATE_URL);
+  let csvText = await fetchCsvWithRetries(DEFAULT_VPNGATE_URL, {
+    retries: 3,
+    timeoutMs: isOfficialPrimary ? 40000 : 15000,
+    requireEofMarker: isOfficialPrimary,
+    label: isOfficialPrimary ? 'vpngate-iphone' : 'vpngate-primary'
+  });
+  let sourceName = isOfficialPrimary ? 'vpngate-iphone' : 'vpngate-pool';
+
+  if (!csvText && DEFAULT_VPNGATE_URL !== FALLBACK_VPNGATE_URL) {
+    console.warn('  ↪️ 主源多次拉取失败，回退到备用镜像源...');
+    const isOfficialFallback = /vpngate\.net\/api\/iphone/i.test(FALLBACK_VPNGATE_URL);
+    csvText = await fetchCsvWithRetries(FALLBACK_VPNGATE_URL, {
+      retries: 2,
+      timeoutMs: isOfficialFallback ? 40000 : 15000,
+      requireEofMarker: isOfficialFallback,
+      label: isOfficialFallback ? 'vpngate-iphone' : 'vpngate-pool'
+    });
+    if (csvText) sourceName = isOfficialFallback ? 'vpngate-iphone' : 'vpngate-pool';
   }
   return { csvText, sourceName };
 }
 
-async function runSstpProbe(csvText, sourceName) {
-  if (!csvText) return { alive: [], sourceName, probed: 0, error: 'fetch_failed' };
+async function runSstpProbe(csvText, sourceName, oldAliveList = []) {
+  if (!csvText) return { alive: [], sourceName, probed: 0, reprobed: 0, error: 'fetch_failed' };
   const parsed = parseVpngateCandidates(csvText, DEFAULT_SSTP_COUNTRIES, SSTP_MAX_SESSIONS);
   const candidates = selectBalancedCandidates(parsed, DEFAULT_SSTP_COUNTRIES, SSTP_PROBE_LIMIT);
+  const seen = new Set(candidates.map(c => `${c.ip}:${c.port}`));
+  const allowedSet = new Set(DEFAULT_SSTP_COUNTRIES);
+  let reprobed = 0;
+  for (const prev of oldAliveList || []) {
+    if (!prev?.host || !isPublicIPv4(prev.host)) continue;
+    const port = Number(prev.port) || 443;
+    const cc = String(prev.cc || '').toUpperCase();
+    if (!allowedSet.has(cc)) continue;
+    const key = `${prev.host}:${port}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    reprobed++;
+    candidates.push({
+      hostName: prev.hostName || '',
+      ip: prev.host,
+      port,
+      cc,
+      score: Number(prev.score) || 0,
+      ping: Number.isFinite(Number(prev.ping)) ? Number(prev.ping) : 999,
+      speed: Number(prev.speed) || 0,
+      sessions: Number(prev.sessions) || 0
+    });
+  }
   const alive = [];
-  for (let i = 0; i < candidates.length; i += SSTP_PROBE_CONCURRENCY) {
-    const batch = candidates.slice(i, i + SSTP_PROBE_CONCURRENCY);
+  const step = SSTP_PROBE_CONCURRENCY > 0 ? SSTP_PROBE_CONCURRENCY : Math.max(1, candidates.length);
+  for (let i = 0; i < candidates.length; i += step) {
+    const batch = candidates.slice(i, i + step);
     const results = await Promise.all(batch.map(c => probeSstpCandidate(c, SSTP_PROBE_TIMEOUT_MS)));
     for (const r of results) if (r.ok && r.node) alive.push(r.node);
   }
   alive.sort((a, b) => (b.score - a.score) || (a.rtt - b.rtt));
-  return { alive, sourceName, probed: candidates.length };
+  return { alive, sourceName, probed: candidates.length, reprobed };
 }
 
 // ======================== 主同步流程 ========================
@@ -751,10 +819,11 @@ async function main() {
       srcMeta.__sstp_csv__ = { h: csvHash, c: nowIso };
       srcMetaDirty = true;
     }
-    const sstpRes = await runSstpProbe(csvText, sourceName);
+    const sstpRes = await runSstpProbe(csvText, sourceName, oldAliveList);
     const byCc = {};
     for (const n of sstpRes.alive) byCc[n.cc] = (byCc[n.cc] || 0) + 1;
-    console.log(`  📡 SSTP 探测完成: 存活 ${sstpRes.alive.length}/${sstpRes.probed} (${Object.entries(byCc).map(([k, v]) => `${k}:${v}`).join(' ') || '无'})`);
+    const reprobeTag = sstpRes.reprobed ? `, 含历史补测 ${sstpRes.reprobed}` : '';
+    console.log(`  📡 SSTP 探测完成: 存活 ${sstpRes.alive.length}/${sstpRes.probed}${reprobeTag} (${Object.entries(byCc).map(([k, v]) => `${k}:${v}`).join(' ') || '无'})`);
     if (sstpRes.alive.length > 0) {
       const oldSet = new Set(oldAliveList.map(n => `${n.host}:${n.port}`));
       const newSet = new Set(sstpRes.alive.map(n => `${n.host}:${n.port}`));
@@ -771,11 +840,11 @@ async function main() {
       };
       if (FORCE_UPDATE || sha256(normAlive) !== sha256(normOld)) {
         kvBulkWrites.push({ key: OUTBOUND_POOL_KV_KEY, value: JSON.stringify(poolData) });
-        console.log(`  ✅ [KV 更新] outbound_pool_v1 变动: 新增 ${added.length} 个, 下线 ${removed.length} 个`);
+        console.log(`  ✅ [KV 更新] sstp_pool.json 变动: 新增 ${added.length} 个, 下线 ${removed.length} 个`);
         if (added.length) console.log(`     + 新增: ${added.slice(0, 8).join(', ')}${added.length > 8 ? ' ...' : ''}`);
         if (removed.length) console.log(`     - 下线: ${removed.slice(0, 8).join(', ')}${removed.length > 8 ? ' ...' : ''}`);
       } else {
-        console.log('  ⏭️ [KV 跳过] outbound_pool_v1 存活节点集合未变');
+        console.log('  ⏭️ [KV 跳过] sstp_pool.json 存活节点集合未变');
       }
       writeReleaseAsset('sstp_pool.json', JSON.stringify(poolData, null, 2));
     } else {
