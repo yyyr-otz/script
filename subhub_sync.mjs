@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import tls from 'node:tls';
 
@@ -21,6 +23,11 @@ const SSTP_MAX_SESSIONS = Math.max(1, Number(process.env.SSTP_MAX_SESSIONS) || 1
 const SSTP_PROBE_LIMIT = Math.max(0, Number(process.env.SSTP_PROBE_LIMIT) || 0);
 const SSTP_PROBE_CONCURRENCY = Math.max(0, Number(process.env.SSTP_PROBE_CONCURRENCY) || 0);
 const SSTP_PROBE_TIMEOUT_MS = Math.max(1000, Math.min(10000, Number(process.env.SSTP_PROBE_TIMEOUT_MS) || 3500));
+const TURN_RESULTS_URL = (process.env.TURN_RESULTS_URL ?? 'https://raw.githubusercontent.com/ToiCF/CF-Workers-TURN/main/turn_results.txt').trim();
+const TURN_IPV4_LIST_URL = (process.env.TURN_IPV4_LIST_URL || 'https://raw.githubusercontent.com/pradt2/always-online-stun/master/valid_ipv4s_tcp.txt').trim();
+const TURN_HOST_LIST_URL = (process.env.TURN_HOST_LIST_URL || 'https://raw.githubusercontent.com/pradt2/always-online-stun/master/valid_hosts_tcp.txt').trim();
+const TURN_PROBE_TIMEOUT_MS = Math.max(1500, Math.min(12000, Number(process.env.TURN_PROBE_TIMEOUT_MS) || 4000));
+const TURN_ENABLE = process.env.TURN_ENABLE !== 'false' && process.env.TURN_ENABLE !== '0';
 
 const HOT_POOL_MAX_V4 = 2000;
 const HOT_POOL_MAX_V48 = 1000;
@@ -828,6 +835,432 @@ function printSstpProbeReport(sstpRes) {
   }
 }
 
+
+// ======================== TURN TCP 并发中继探测（仅免密开放节点或显式凭证） ========================
+const STUN_MAGIC = Buffer.from([0x21, 0x12, 0xa4, 0x42]);
+const STUN_MT = { ALLOC_REQ: 0x0003, ALLOC_OK: 0x0103, ALLOC_ERR: 0x0113, PERM_REQ: 0x0008, PERM_OK: 0x0108, CONN_REQ: 0x000a, CONN_OK: 0x010a, BIND_REQ: 0x000b, BIND_OK: 0x010b };
+const STUN_AT = { USER: 0x0006, INTEGRITY: 0x0008, ERROR: 0x0009, PEER: 0x0012, REALM: 0x0014, NONCE: 0x0015, TRANSPORT: 0x0019, CONNID: 0x002a, SOFTWARE: 0x8022 };
+
+function stunAttr(type, val) {
+  const pad = (4 - (val.length % 4)) % 4;
+  const b = Buffer.alloc(4 + val.length + pad);
+  b.writeUInt16BE(type, 0);
+  b.writeUInt16BE(val.length, 2);
+  val.copy(b, 4);
+  return b;
+}
+
+function stunMsg(type, tid, attrs = []) {
+  const body = Buffer.concat(attrs);
+  const hdr = Buffer.alloc(20);
+  hdr.writeUInt16BE(type, 0);
+  hdr.writeUInt16BE(body.length, 2);
+  STUN_MAGIC.copy(hdr, 4);
+  tid.copy(hdr, 8);
+  return Buffer.concat([hdr, body]);
+}
+
+function stunXorPeer(ip, port) {
+  const b = Buffer.alloc(8);
+  b[1] = 1;
+  b.writeUInt16BE(port ^ 0x2112, 2);
+  const parts = ip.split('.');
+  for (let i = 0; i < 4; i++) b[4 + i] = (Number(parts[i]) || 0) ^ STUN_MAGIC[i];
+  return b;
+}
+
+function stunSign(msg, key) {
+  if (!key) return msg;
+  const copy = Buffer.from(msg);
+  copy.writeUInt16BE(msg.length - 20 + 24, 2);
+  const hmac = crypto.createHmac('sha1', key).update(copy).digest();
+  return Buffer.concat([copy, stunAttr(STUN_AT.INTEGRITY, hmac)]);
+}
+
+function stunParse(buf) {
+  if (!buf || buf.length < 20) return null;
+  if (!buf.subarray(4, 8).equals(STUN_MAGIC)) return null;
+  const ml = buf.readUInt16BE(2);
+  if (buf.length < 20 + ml) return null;
+  const attrs = {};
+  for (let o = 20; o + 4 <= 20 + ml;) {
+    const t = buf.readUInt16BE(o);
+    const l = buf.readUInt16BE(o + 2);
+    if (o + 4 + l > 20 + ml) break;
+    attrs[t] = buf.subarray(o + 4, o + 4 + l);
+    o += 4 + l + ((4 - (l % 4)) % 4);
+  }
+  const errData = attrs[STUN_AT.ERROR];
+  const errCode = (errData && errData.length >= 4) ? ((errData[2] & 7) * 100 + errData[3]) : 0;
+  return { type: buf.readUInt16BE(0), attrs, errCode, totalLen: 20 + ml };
+}
+
+function connectTcpWithTimeout(host, port, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const sock = net.createConnection({ host, port });
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      sock.destroy();
+      reject(new Error('timeout'));
+    }, timeoutMs);
+    sock.once('connect', () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(sock);
+    });
+    sock.once('error', err => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+function createStunReader(sock) {
+  let buf = Buffer.alloc(0);
+  let ended = false;
+  let waiter = null;
+  const tryFlush = () => {
+    if (!waiter) return;
+    if (buf.length >= 20) {
+      if (!buf.subarray(4, 8).equals(STUN_MAGIC)) {
+        const w = waiter; waiter = null; w.rej(new Error('non_stun'));
+        return;
+      }
+      const ml = buf.readUInt16BE(2);
+      if (buf.length >= 20 + ml) {
+        const pkt = stunParse(buf.subarray(0, 20 + ml));
+        buf = buf.subarray(20 + ml);
+        const w = waiter; waiter = null; w.res(pkt);
+        return;
+      }
+    }
+    if (ended) {
+      const w = waiter; waiter = null; w.rej(new Error('eof'));
+    }
+  };
+  sock.on('data', chunk => { buf = Buffer.concat([buf, chunk]); tryFlush(); });
+  sock.on('end', () => { ended = true; tryFlush(); });
+  sock.on('close', () => { ended = true; tryFlush(); });
+  sock.on('error', err => {
+    ended = true;
+    if (waiter) { const w = waiter; waiter = null; w.rej(err); }
+  });
+  return timeoutMs => new Promise((res, rej) => {
+    const t = setTimeout(() => {
+      if (waiter && waiter.rej === wrappedRej) waiter = null;
+      rej(new Error('timeout'));
+    }, timeoutMs);
+    const wrappedRes = v => { clearTimeout(t); res(v); };
+    const wrappedRej = e => { clearTimeout(t); rej(e); };
+    waiter = { res: wrappedRes, rej: wrappedRej };
+    tryFlush();
+  });
+}
+
+function parseTurnCandidateLine(raw) {
+  let s = String(raw || '').trim();
+  if (!s || s.startsWith('#') || s.startsWith('//')) return null;
+  if (/^turn:\/\//i.test(s)) s = s.slice(7);
+  s = s.split('#')[0].split('/')[0].trim();
+  let user = '', pass = '', hostPort = s;
+  const at = s.lastIndexOf('@');
+  if (at !== -1) {
+    const cred = s.slice(0, at);
+    hostPort = s.slice(at + 1);
+    const col = cred.indexOf(':');
+    if (col === -1) user = cred;
+    else { user = cred.slice(0, col); pass = cred.slice(col + 1); }
+  }
+  if (hostPort.startsWith('[')) return null; // 跳过 IPv6（Actions 默认无 IPv6 出口）
+  const col = hostPort.lastIndexOf(':');
+  const host = col !== -1 ? hostPort.slice(0, col).trim() : hostPort.trim();
+  const port = col !== -1 ? (parseInt(hostPort.slice(col + 1), 10) || 3478) : 3478;
+  if (!host || !(port >= 1 && port <= 65535)) return null;
+  return { host, port, user, pass };
+}
+
+function parseTurnResultsLine(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s.startsWith('#') || s.startsWith('//')) return null;
+  const parts = s.split(/\s+/);
+  const hostPort = parts[0] || '';
+  const mode = (parts[1] || '').toUpperCase();
+  if (!hostPort || hostPort.startsWith('[')) return null;
+  if (mode === 'UDP') return null; // 仅探测支持 TCP/ALL 的 TURN 节点
+  const col = hostPort.lastIndexOf(':');
+  const host = col !== -1 ? hostPort.slice(0, col).trim() : hostPort.trim();
+  const port = col !== -1 ? (parseInt(hostPort.slice(col + 1), 10) || 3478) : 3478;
+  if (!host || !(port >= 1 && port <= 65535)) return null;
+  let user = '', pass = '';
+  const credMatch = s.match(/\bCRED\(([^)]*)\)/);
+  if (credMatch) {
+    const credStr = credMatch[1];
+    const ci = credStr.indexOf(':');
+    if (ci === -1) user = credStr;
+    else { user = credStr.slice(0, ci); pass = credStr.slice(ci + 1); }
+  } else if (!/\bNO_AUTH\b/.test(s)) {
+    return null;
+  }
+  return { host, port, user, pass };
+}
+
+async function fetchTurnCandidates(oldTurnList = []) {
+  const seen = new Set();
+  const credHostPorts = new Set();
+  const list = [];
+  const addItem = (item, source) => {
+    if (!item?.host) return;
+    const hp = `${item.host}:${item.port}`;
+    if (!item.user && credHostPorts.has(hp)) return;
+    if (item.user) credHostPorts.add(hp);
+    const key = `${hp}:${item.user || ''}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    list.push({ ...item, source });
+  };
+
+  for (const line of (process.env.TURN_CANDIDATES || '').split(/[\r\n,;]+/)) {
+    const parsed = parseTurnResultsLine(line) || parseTurnCandidateLine(line);
+    if (parsed) addItem(parsed, 'env');
+  }
+
+  const [resultsRes, v4Res, hostRes] = await Promise.allSettled([
+    TURN_RESULTS_URL ? fetch(TURN_RESULTS_URL, { signal: AbortSignal.timeout(15000) }).then(r => r.ok ? r.text() : '') : Promise.resolve(''),
+    TURN_IPV4_LIST_URL ? fetch(TURN_IPV4_LIST_URL, { signal: AbortSignal.timeout(15000) }).then(r => r.ok ? r.text() : '') : Promise.resolve(''),
+    TURN_HOST_LIST_URL ? fetch(TURN_HOST_LIST_URL, { signal: AbortSignal.timeout(15000) }).then(r => r.ok ? r.text() : '') : Promise.resolve('')
+  ]);
+
+  if (resultsRes.status === 'fulfilled' && resultsRes.value) {
+    for (const line of resultsRes.value.split(/\r?\n/)) {
+      const parsed = parseTurnResultsLine(line);
+      if (parsed && isPublicIPv4(parsed.host)) addItem(parsed, 'turn-results');
+    }
+  }
+
+  if (v4Res.status === 'fulfilled' && v4Res.value) {
+    for (const line of v4Res.value.split(/\r?\n/)) {
+      const parsed = parseTurnCandidateLine(line);
+      if (parsed && isPublicIPv4(parsed.host)) addItem(parsed, 'stun-v4');
+    }
+  }
+
+  if (hostRes.status === 'fulfilled' && hostRes.value) {
+    const hostEntries = hostRes.value.split(/\r?\n/).map(parseTurnCandidateLine).filter(x => x && !isIPv4(x.host));
+    await Promise.all(hostEntries.map(async entry => {
+      try {
+        const res = await dns.lookup(entry.host, { family: 4 });
+        if (res?.address && isPublicIPv4(res.address)) {
+          addItem({ ...entry, host: res.address, domain: entry.host }, 'stun-host');
+        }
+      } catch {}
+    }));
+  }
+
+  let reprobed = 0;
+  for (const prev of oldTurnList || []) {
+    if (!prev?.host || !isPublicIPv4(prev.host)) continue;
+    const item = { host: prev.host, port: Number(prev.port) || 3478, user: prev.user || '', pass: prev.pass || '', cc: prev.cc || '' };
+    const key = `${item.host}:${item.port}:${item.user}`;
+    if (!seen.has(key)) {
+      reprobed++;
+      addItem(item, 'reprobe');
+    }
+  }
+  return { list, reprobed };
+}
+
+async function probeTurnTcpCandidate(cand, verifyIp, verifyHost, timeoutMs) {
+  const t0 = Date.now();
+  let ctrl = null, data = null;
+  const close = () => {
+    try { ctrl?.destroy(); } catch {}
+    try { data?.destroy(); } catch {}
+  };
+  try {
+    ctrl = await connectTcpWithTimeout(cand.host, cand.port, timeoutMs);
+    const readCtrl = createStunReader(ctrl);
+    const tid = () => crypto.randomBytes(12);
+    const tp = Buffer.from([6, 0, 0, 0]); // TCP
+    ctrl.write(stunMsg(STUN_MT.ALLOC_REQ, tid(), [stunAttr(STUN_AT.TRANSPORT, tp)]));
+    let r = await readCtrl(timeoutMs);
+    if (!r) { close(); return { ok: false, err: 'no_resp' }; }
+    const sw = r.attrs[STUN_AT.SOFTWARE] ? r.attrs[STUN_AT.SOFTWARE].toString('utf8').replace(/\0/g, '').trim() : '';
+
+    let key = null;
+    let aa = [];
+    if (r.type === STUN_MT.ALLOC_ERR) {
+      if (r.errCode === 401 && cand.user && cand.pass) {
+        const realm = (r.attrs[STUN_AT.REALM] || Buffer.alloc(0)).toString('utf8');
+        const nonce = r.attrs[STUN_AT.NONCE] || Buffer.alloc(0);
+        key = crypto.createHash('md5').update(`${cand.user}:${realm}:${cand.pass}`).digest();
+        aa = [stunAttr(STUN_AT.USER, Buffer.from(cand.user)), stunAttr(STUN_AT.REALM, Buffer.from(realm)), stunAttr(STUN_AT.NONCE, nonce)];
+        ctrl.write(stunSign(stunMsg(STUN_MT.ALLOC_REQ, tid(), [stunAttr(STUN_AT.TRANSPORT, tp), ...aa]), key));
+        r = await readCtrl(timeoutMs);
+      } else if (r.errCode === 401) {
+        close();
+        return { ok: false, err: 'auth_required' };
+      } else {
+        close();
+        return { ok: false, err: `alloc_err_${r.errCode || r.type}` };
+      }
+    }
+    if (!r || r.type !== STUN_MT.ALLOC_OK) {
+      close();
+      return { ok: false, err: r?.errCode ? `alloc_err_${r.errCode}` : 'alloc_failed' };
+    }
+
+    const peer = stunAttr(STUN_AT.PEER, stunXorPeer(verifyIp, 443));
+    const permMsg = stunSign(stunMsg(STUN_MT.PERM_REQ, tid(), [peer, ...aa]), key);
+    const connMsg = stunSign(stunMsg(STUN_MT.CONN_REQ, tid(), [peer, ...aa]), key);
+    ctrl.write(Buffer.concat([permMsg, connMsg]));
+
+    const pr = await readCtrl(timeoutMs);
+    if (!pr || pr.type !== STUN_MT.PERM_OK) {
+      close();
+      return { ok: false, err: pr?.errCode ? `perm_err_${pr.errCode}` : 'perm_failed' };
+    }
+    const cr = await readCtrl(timeoutMs);
+    const connId = cr?.attrs?.[STUN_AT.CONNID];
+    if (!cr || cr.type !== STUN_MT.CONN_OK || !connId) {
+      close();
+      return { ok: false, err: cr?.errCode ? `conn_err_${cr.errCode}` : 'conn_failed' };
+    }
+
+    data = await connectTcpWithTimeout(cand.host, cand.port, timeoutMs);
+    const readData = createStunReader(data);
+    data.write(stunSign(stunMsg(STUN_MT.BIND_REQ, tid(), [stunAttr(STUN_AT.CONNID, connId), ...aa]), key));
+    const br = await readData(timeoutMs);
+    if (!br || br.type !== STUN_MT.BIND_OK) {
+      close();
+      return { ok: false, err: br?.errCode ? `bind_err_${br.errCode}` : 'bind_failed' };
+    }
+
+    // 通过 TURN 隧道真实完成一次 TLS + HTTP 请求并尝试读取出口地区
+    const geo = await new Promise((resolve, reject) => {
+      const t = setTimeout(() => { try { tsock.destroy(); } catch {} reject(new Error('tls_timeout')); }, timeoutMs);
+      const tsock = tls.connect({ socket: data, servername: verifyHost }, () => {
+        tsock.write(`GET / HTTP/1.1\r\nHost: ${verifyHost}\r\nUser-Agent: SubHub-Sync/3.4\r\nConnection: close\r\n\r\n`);
+      });
+      let raw = '';
+      tsock.on('data', chunk => {
+        if (raw.length < 8192) raw += chunk.toString('utf8');
+      });
+      tsock.on('end', () => {
+        clearTimeout(t);
+        const idx = raw.indexOf('\r\n\r\n');
+        if (idx === -1) return reject(new Error('relay_bad_http'));
+        try {
+          const j = JSON.parse(raw.slice(idx + 4));
+          resolve({ cc: String(j?.location?.country_code || '').toUpperCase() });
+        } catch {
+          resolve({ cc: '' });
+        }
+      });
+      tsock.on('error', err => { clearTimeout(t); reject(err); });
+    });
+
+    close();
+    return {
+      ok: true,
+      node: {
+        host: cand.host,
+        port: cand.port,
+        user: cand.user || '',
+        pass: cand.pass || '',
+        cc: geo.cc || cand.cc || '',
+        rtt: Math.max(1, Date.now() - t0),
+        sw
+      }
+    };
+  } catch (e) {
+    close();
+    return { ok: false, err: e?.code || e?.message || 'error' };
+  }
+}
+
+async function runTurnProbe(oldTurnList = []) {
+  const { list, reprobed } = await fetchTurnCandidates(oldTurnList);
+  if (!list.length) return { alive: [], probed: 0, reprobed: 0, failReasons: new Map() };
+  let verifyHost = 'api.ipapi.is';
+  let verifyIp = '';
+  try {
+    const res = await dns.lookup(verifyHost, { family: 4 });
+    verifyIp = res?.address || '';
+  } catch {}
+  if (!verifyIp) {
+    verifyHost = 'cloudflare.com';
+    verifyIp = '1.1.1.1';
+  }
+
+  const classifyTurnErr = err => {
+    const m = String(err || '');
+    if (/timeout/i.test(m)) return '超时 (timeout)';
+    if (/ECONNREFUSED/i.test(m)) return '连接被拒绝 (ECONNREFUSED)';
+    if (/auth_required/i.test(m)) return '需要认证 (401)';
+    if (/non_stun|eof|ECONNRESET/i.test(m)) return '非STUN/连接重置';
+    if (/alloc_err|perm_err|conn_err|bind_err/i.test(m)) return `TURN拒绝 (${m.slice(0, 20)})`;
+    return m.slice(0, 30) || '未知错误';
+  };
+
+  const alive = [];
+  const failReasons = new Map();
+  const results = await Promise.all(list.map(async c => ({ c, r: await probeTurnTcpCandidate(c, verifyIp, verifyHost, TURN_PROBE_TIMEOUT_MS) })));
+  for (const { c, r } of results) {
+    if (r.ok && r.node) {
+      alive.push(r.node);
+    } else {
+      const reason = classifyTurnErr(r.err);
+      let entry = failReasons.get(reason);
+      if (!entry) { entry = { count: 0, samples: [] }; failReasons.set(reason, entry); }
+      entry.count++;
+      if (entry.samples.length < 3) entry.samples.push(`${c.host}:${c.port}`);
+    }
+  }
+  alive.sort((a, b) => a.rtt - b.rtt);
+  return { alive, probed: list.length, reprobed, failReasons };
+}
+
+function printTurnProbeReport(turnRes) {
+  const { alive, probed, reprobed, failReasons } = turnRes;
+  const failedTotal = Math.max(0, probed - alive.length);
+  const visLen = s => [...String(s)].reduce((n, ch) => n + (/[\u2E80-\u9FFF\uFF00-\uFFEF]/.test(ch) ? 2 : 1), 0);
+  const pad = (s, w) => { const str = String(s); return str + ' '.repeat(Math.max(0, w - visLen(str))); };
+  const sortedFails = [...(failReasons || new Map()).entries()].sort((a, b) => b[1].count - a[1].count);
+
+  if (sortedFails.length > 0) {
+    console.log('  ┌──────────────────────────────────┬──────┬────────┬─────────────────────────────────────────────┐');
+    console.log('  │ TURN 失败原因                    │ 数量 │ 占比   │ 示例节点                                    │');
+    console.log('  ├──────────────────────────────────┼──────┼────────┼─────────────────────────────────────────────┤');
+    for (const [reason, info] of sortedFails) {
+      const pct = failedTotal ? `${((info.count / failedTotal) * 100).toFixed(1)}%` : '0.0%';
+      console.log(`  │ ${pad(reason, 32)} │ ${pad(info.count, 4)} │ ${pad(pct, 6)} │ ${pad(info.samples.join(', ').slice(0, 43), 43)} │`);
+    }
+    console.log('  └──────────────────────────────────┴──────┴────────┴─────────────────────────────────────────────┘');
+  }
+
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    const md = [
+      '### TURN TCP 中继探测统计',
+      '',
+      `> 候选总数: **${probed}** | 存活: **${alive.length}** | 失败: **${failedTotal}**` + (reprobed ? ` | 历史补测: **${reprobed}**` : '')
+    ];
+    if (sortedFails.length > 0) {
+      md.push('', '| TURN 失败原因 | 数量 | 占比 | 示例节点 |', '| --- | ---: | ---: | --- |');
+      for (const [reason, info] of sortedFails) {
+        const pct = failedTotal ? `${((info.count / failedTotal) * 100).toFixed(1)}%` : '0.0%';
+        md.push(`| ${reason} | ${info.count} | ${pct} | ${info.samples.join(', ')} |`);
+      }
+    }
+    md.push('');
+    try { fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md.join('\n') + '\n', 'utf8'); } catch {}
+  }
+}
+
 // ======================== 主同步流程 ========================
 async function main() {
   assertCfEnv();
@@ -984,15 +1417,20 @@ async function main() {
     writeReleaseAsset('perm64.txt', allPerm64Chunks.join('\n'));
   }
 
-  console.log('==> 3. 检查 SSTP 源表与节点可用性...');
+  console.log('==> 3. 检查 SSTP / TURN 源表与节点可用性...');
   const oldPool = await kvGetJson(OUTBOUND_POOL_KV_KEY, {});
   const oldAliveList = Array.isArray(oldPool?.pools?.sstp) ? oldPool.pools.sstp : [];
+  const oldTurnList = Array.isArray(oldPool?.pools?.turn) ? oldPool.pools.turn : [];
   const [{ csvText, sourceName }, htmlText] = await Promise.all([fetchSstpCsv(), fetchVpngateHtml()]);
   const csvHash = csvText ? sha256(csvText).slice(0, 12) : '';
   const prevCsvHash = srcMeta.__sstp_csv__?.h || '';
   const csvChanged = Boolean(csvHash && csvHash !== prevCsvHash);
   const sstpAgeMs = nowMs - (Number(oldPool?.updated) || 0);
   const sstpMinIntervalMs = (Number(process.env.SSTP_MIN_INTERVAL_HOURS) || 3) * 3600 * 1000;
+
+  let nextSstpList = oldAliveList;
+  let nextSstpSource = oldPool?.source || sourceName;
+  let poolDirty = false;
 
   if (!FORCE_UPDATE && oldAliveList.length > 0 && !csvChanged && sstpAgeMs < sstpMinIntervalMs) {
     const minsAgo = Math.round(sstpAgeMs / 60000);
@@ -1016,25 +1454,58 @@ async function main() {
       const removed = [...oldSet].filter(x => !newSet.has(x));
       const normAlive = [...newSet].sort().join('\n');
       const normOld = [...oldSet].sort().join('\n');
-      const poolData = {
-        version: 1,
-        updated: nowMs,
-        source: sstpRes.sourceName,
-        countries: DEFAULT_SSTP_COUNTRIES,
-        pools: { ...(oldPool?.pools || {}), sstp: sstpRes.alive }
-      };
+      nextSstpList = sstpRes.alive;
+      nextSstpSource = sstpRes.sourceName;
       if (FORCE_UPDATE || sha256(normAlive) !== sha256(normOld)) {
-        kvBulkWrites.push({ key: OUTBOUND_POOL_KV_KEY, value: JSON.stringify(poolData) });
-        console.log(`  ✅ [KV 更新] sstp_pool.json 变动: 新增 ${added.length} 个, 下线 ${removed.length} 个`);
+        poolDirty = true;
+        console.log(`  ✅ [SSTP 池变动] 新增 ${added.length} 个, 下线 ${removed.length} 个`);
         if (added.length) console.log(`     + 新增: ${added.slice(0, 8).join(', ')}${added.length > 8 ? ' ...' : ''}`);
         if (removed.length) console.log(`     - 下线: ${removed.slice(0, 8).join(', ')}${removed.length > 8 ? ' ...' : ''}`);
-      } else {
-        console.log('  ⏭️ [KV 跳过] sstp_pool.json 存活节点集合未变');
       }
-      writeReleaseAsset('sstp_pool.json', JSON.stringify(poolData, null, 2));
     } else {
       console.warn('  ⚠️ 本轮 SSTP 探测存活为 0，保留 KV 历史节点池');
     }
+  }
+
+  let nextTurnList = oldTurnList;
+  if (TURN_ENABLE) {
+    console.log('  🔍 开始并发探测 TURN TCP 池 (valid_ipv4s_tcp + valid_hosts_tcp)...');
+    const turnRes = await runTurnProbe(oldTurnList);
+    const turnReprobeTag = turnRes.reprobed ? `, 含历史补测 ${turnRes.reprobed}` : '';
+    console.log(`  📡 TURN 探测完成: 存活 ${turnRes.alive.length}/${turnRes.probed}${turnReprobeTag}`);
+    printTurnProbeReport(turnRes);
+    if (turnRes.alive.length > 0 || oldTurnList.length > 0) {
+      const oldTurnSet = new Set(oldTurnList.map(n => `${n.host}:${n.port}`));
+      const newTurnSet = new Set(turnRes.alive.map(n => `${n.host}:${n.port}`));
+      const normTurnNew = [...newTurnSet].sort().join('\n');
+      const normTurnOld = [...oldTurnSet].sort().join('\n');
+      if (turnRes.alive.length > 0) {
+        nextTurnList = turnRes.alive;
+        if (FORCE_UPDATE || sha256(normTurnNew) !== sha256(normTurnOld)) {
+          poolDirty = true;
+          console.log(`  ✅ [TURN 池变动] 当前存活 ${nextTurnList.length} 个`);
+        }
+      } else {
+        console.warn('  ⚠️ 本轮 TURN 探测存活为 0，保留 KV 历史 TURN 池');
+      }
+    }
+  }
+
+  if (nextSstpList.length > 0 || nextTurnList.length > 0) {
+    const poolData = {
+      version: 1,
+      updated: nowMs,
+      source: nextSstpSource,
+      countries: DEFAULT_SSTP_COUNTRIES,
+      pools: { ...(oldPool?.pools || {}), sstp: nextSstpList, turn: nextTurnList }
+    };
+    if (poolDirty || FORCE_UPDATE) {
+      kvBulkWrites.push({ key: OUTBOUND_POOL_KV_KEY, value: JSON.stringify(poolData) });
+      console.log(`  ✅ [KV 更新] sstp_pool.json (SSTP=${nextSstpList.length}, TURN=${nextTurnList.length})`);
+    } else {
+      console.log(`  ⏭️ [KV 跳过] sstp_pool.json 未变 (SSTP=${nextSstpList.length}, TURN=${nextTurnList.length})`);
+    }
+    writeReleaseAsset('sstp_pool.json', JSON.stringify(poolData, null, 2));
   }
 
   if (srcMetaDirty) {
