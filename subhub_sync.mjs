@@ -15,7 +15,7 @@ const FORCE_UPDATE = process.env.FORCE_UPDATE === 'true' || process.env.FORCE_UP
 const OUT_DIR = path.resolve('dist/subhub');
 fs.mkdirSync(OUT_DIR, { recursive: true });
 
-const OUTBOUND_POOL_KV_KEY = 'sstp_pool.json';
+const OUTBOUND_POOL_KV_KEY = 'outbounds_pool.json';
 const DEFAULT_VPNGATE_URL = (process.env.VPNGATE_URL || 'https://www.vpngate.net/api/iphone/').trim();
 const FALLBACK_VPNGATE_URL = 'https://raw.githubusercontent.com/svg8bit/vpngate-pool/refs/heads/main/servers.csv';
 const DEFAULT_SSTP_COUNTRIES = ((process.env.SSTP_COUNTRIES || 'JP,KR,US').split(/[,\s]+/).map(s => s.trim().toUpperCase()).filter(s => /^[A-Z]{2}$/.test(s)));
@@ -1501,11 +1501,11 @@ async function main() {
     };
     if (poolDirty || FORCE_UPDATE) {
       kvBulkWrites.push({ key: OUTBOUND_POOL_KV_KEY, value: JSON.stringify(poolData) });
-      console.log(`  ✅ [KV 更新] sstp_pool.json (SSTP=${nextSstpList.length}, TURN=${nextTurnList.length})`);
+      console.log(`  ✅ [KV 更新] outbounds_pool.json (SSTP=${nextSstpList.length}, TURN=${nextTurnList.length})`);
     } else {
-      console.log(`  ⏭️ [KV 跳过] sstp_pool.json 未变 (SSTP=${nextSstpList.length}, TURN=${nextTurnList.length})`);
+      console.log(`  ⏭️ [KV 跳过] outbounds_pool.json 未变 (SSTP=${nextSstpList.length}, TURN=${nextTurnList.length})`);
     }
-    writeReleaseAsset('sstp_pool.json', JSON.stringify(poolData, null, 2));
+    writeReleaseAsset('outbounds_pool.json', JSON.stringify(poolData, null, 2));
   }
 
   if (srcMetaDirty) {
