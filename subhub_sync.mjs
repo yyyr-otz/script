@@ -1141,10 +1141,11 @@ async function probeTurnTcpCandidate(cand, verifyIp, verifyHost, timeoutMs) {
     }
 
     // 通过 TURN 隧道真实完成一次 TLS + HTTP 请求并尝试读取出口地区
+    const verifyPath = verifyHost === 'ipinfo.io' ? '/json' : (verifyHost === 'cloudflare.com' ? '/cdn-cgi/trace' : '/');
     const geo = await new Promise((resolve, reject) => {
       const t = setTimeout(() => { try { tsock.destroy(); } catch {} reject(new Error('tls_timeout')); }, timeoutMs);
       const tsock = tls.connect({ socket: data, servername: verifyHost }, () => {
-        tsock.write(`GET / HTTP/1.1\r\nHost: ${verifyHost}\r\nUser-Agent: SubHub-Sync/3.4\r\nConnection: close\r\n\r\n`);
+        tsock.write(`GET ${verifyPath} HTTP/1.1\r\nHost: ${verifyHost}\r\nAccept: application/json\r\nUser-Agent: SubHub-Sync/3.4\r\nConnection: close\r\n\r\n`);
       });
       let raw = '';
       tsock.on('data', chunk => {
@@ -1154,12 +1155,16 @@ async function probeTurnTcpCandidate(cand, verifyIp, verifyHost, timeoutMs) {
         clearTimeout(t);
         const idx = raw.indexOf('\r\n\r\n');
         if (idx === -1) return reject(new Error('relay_bad_http'));
+        const body = raw.slice(idx + 4);
+        let cc = '';
         try {
-          const j = JSON.parse(raw.slice(idx + 4));
-          resolve({ cc: String(j?.location?.country_code || '').toUpperCase() });
+          const j = JSON.parse(body);
+          cc = String(j?.country || j?.location?.country_code || '').trim().toUpperCase();
         } catch {
-          resolve({ cc: '' });
+          const m = body.match(/^loc=([A-Z]{2})$/m);
+          if (m) cc = m[1];
         }
+        resolve({ cc: /^[A-Z]{2}$/.test(cc) ? cc : '' });
       });
       tsock.on('error', err => { clearTimeout(t); reject(err); });
     });
@@ -1186,12 +1191,14 @@ async function probeTurnTcpCandidate(cand, verifyIp, verifyHost, timeoutMs) {
 async function runTurnProbe(oldTurnList = []) {
   const { list, reprobed } = await fetchTurnCandidates(oldTurnList);
   if (!list.length) return { alive: [], probed: 0, reprobed: 0, failReasons: new Map() };
-  let verifyHost = 'api.ipapi.is';
+  let verifyHost = 'ipinfo.io';
   let verifyIp = '';
-  try {
-    const res = await dns.lookup(verifyHost, { family: 4 });
-    verifyIp = res?.address || '';
-  } catch {}
+  for (const h of ['ipinfo.io', 'api.ipapi.is']) {
+    try {
+      const res = await dns.lookup(h, { family: 4 });
+      if (res?.address) { verifyHost = h; verifyIp = res.address; break; }
+    } catch {}
+  }
   if (!verifyIp) {
     verifyHost = 'cloudflare.com';
     verifyIp = '1.1.1.1';
@@ -1232,6 +1239,35 @@ function printTurnProbeReport(turnRes) {
   const pad = (s, w) => { const str = String(s); return str + ' '.repeat(Math.max(0, w - visLen(str))); };
   const sortedFails = [...(failReasons || new Map()).entries()].sort((a, b) => b[1].count - a[1].count);
 
+  const ccMap = new Map();
+  for (const n of alive) {
+    const k = n.cc || '未知';
+    ccMap.set(k, (ccMap.get(k) || 0) + 1);
+  }
+  const sortedCc = [...ccMap.entries()].sort((a, b) => {
+    if (a[0] === '未知') return 1;
+    if (b[0] === '未知') return -1;
+    return b[1] - a[1] || a[0].localeCompare(b[0]);
+  });
+
+  if (sortedCc.length > 0) {
+    const maxRows = 15;
+    const rows = sortedCc.slice(0, maxRows);
+    if (sortedCc.length > maxRows) {
+      const rest = sortedCc.slice(maxRows);
+      const restSum = rest.reduce((s, [, c]) => s + c, 0);
+      rows.push([`其他(${rest.length}国)`, restSum]);
+    }
+    console.log('  ┌──────────────┬──────┬────────┐');
+    console.log('  │ TURN 地区    │ 存活 │ 占比   │');
+    console.log('  ├──────────────┼──────┼────────┤');
+    for (const [cc, cnt] of rows) {
+      const pct = alive.length ? `${((cnt / alive.length) * 100).toFixed(1)}%` : '0.0%';
+      console.log(`  │ ${pad(cc, 12)} │ ${pad(cnt, 4)} │ ${pad(pct, 6)} │`);
+    }
+    console.log('  └──────────────┴──────┴────────┘');
+  }
+
   if (sortedFails.length > 0) {
     console.log('  ┌──────────────────────────────────┬──────┬────────┬─────────────────────────────────────────────┐');
     console.log('  │ TURN 失败原因                    │ 数量 │ 占比   │ 示例节点                                    │');
@@ -1249,6 +1285,13 @@ function printTurnProbeReport(turnRes) {
       '',
       `> 候选总数: **${probed}** | 存活: **${alive.length}** | 失败: **${failedTotal}**` + (reprobed ? ` | 历史补测: **${reprobed}**` : '')
     ];
+    if (sortedCc.length > 0) {
+      md.push('', '| TURN 地区 | 存活 | 占比 |', '| --- | ---: | ---: |');
+      for (const [cc, cnt] of sortedCc) {
+        const pct = alive.length ? `${((cnt / alive.length) * 100).toFixed(1)}%` : '0.0%';
+        md.push(`| ${cc} | ${cnt} | ${pct} |`);
+      }
+    }
     if (sortedFails.length > 0) {
       md.push('', '| TURN 失败原因 | 数量 | 占比 | 示例节点 |', '| --- | ---: | ---: | --- |');
       for (const [reason, info] of sortedFails) {
@@ -1471,8 +1514,14 @@ async function main() {
   if (TURN_ENABLE) {
     console.log('  🔍 开始并发探测 TURN TCP 池 (valid_ipv4s_tcp + valid_hosts_tcp)...');
     const turnRes = await runTurnProbe(oldTurnList);
+    const turnByCc = {};
+    for (const n of turnRes.alive) {
+      const k = n.cc || '未知';
+      turnByCc[k] = (turnByCc[k] || 0) + 1;
+    }
+    const turnTopCc = Object.entries(turnByCc).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${k}:${v}`).join(' ');
     const turnReprobeTag = turnRes.reprobed ? `, 含历史补测 ${turnRes.reprobed}` : '';
-    console.log(`  📡 TURN 探测完成: 存活 ${turnRes.alive.length}/${turnRes.probed}${turnReprobeTag}`);
+    console.log(`  📡 TURN 探测完成: 存活 ${turnRes.alive.length}/${turnRes.probed}${turnReprobeTag}${turnTopCc ? ` (${turnTopCc})` : ''}`);
     printTurnProbeReport(turnRes);
     if (turnRes.alive.length > 0 || oldTurnList.length > 0) {
       const oldTurnSet = new Set(oldTurnList.map(n => `${n.host}:${n.port}`));
