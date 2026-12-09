@@ -1149,22 +1149,37 @@ async function probeTurnTcpCandidate(cand, verifyIp, verifyHost, timeoutMs) {
       });
       let raw = '';
       tsock.on('data', chunk => {
-        if (raw.length < 8192) raw += chunk.toString('utf8');
+        if (raw.length < 16384) raw += chunk.toString('utf8');
       });
       tsock.on('end', () => {
         clearTimeout(t);
         const idx = raw.indexOf('\r\n\r\n');
         if (idx === -1) return reject(new Error('relay_bad_http'));
-        const body = raw.slice(idx + 4);
+        const head = raw.slice(0, idx);
+        let body = raw.slice(idx + 4);
+        if (/transfer-encoding:\s*chunked/i.test(head)) {
+          let decoded = '';
+          let pos = 0;
+          while (pos < body.length) {
+            const crlf = body.indexOf('\r\n', pos);
+            if (crlf === -1) break;
+            const size = parseInt(body.slice(pos, crlf).split(';')[0].trim(), 16);
+            if (!Number.isFinite(size) || size <= 0) break;
+            decoded += body.slice(crlf + 2, crlf + 2 + size);
+            pos = crlf + 2 + size + 2;
+          }
+          if (decoded) body = decoded;
+        }
         let cc = '';
         try {
           const j = JSON.parse(body);
-          cc = String(j?.country || j?.location?.country_code || '').trim().toUpperCase();
+          cc = String(j?.location?.country_code || j?.country || '').trim().toUpperCase();
         } catch {
-          const m = body.match(/^loc=([A-Z]{2})$/m);
-          if (m) cc = m[1];
+          const m = body.match(/"country_code"\s*:\s*"([A-Z]{2})"/i) || body.match(/^loc=([A-Z]{2})$/m);
+          if (m) cc = m[1].toUpperCase();
         }
-        resolve({ cc: /^[A-Z]{2}$/.test(cc) ? cc : '' });
+        const validCc = /^[A-Z]{2}$/.test(cc) ? cc : '';
+        resolve({ cc: validCc, geoDiag: validCc ? '' : `${head.split('\r\n')[0]} | ${body.replace(/\s+/g, ' ').slice(0, 100)}` });
       });
       tsock.on('error', err => { clearTimeout(t); reject(err); });
     });
@@ -1172,6 +1187,7 @@ async function probeTurnTcpCandidate(cand, verifyIp, verifyHost, timeoutMs) {
     close();
     return {
       ok: true,
+      geoDiag: geo.geoDiag || '',
       node: {
         host: cand.host,
         port: cand.port,
@@ -1214,10 +1230,12 @@ async function runTurnProbe(oldTurnList = []) {
 
   const alive = [];
   const failReasons = new Map();
+  let geoDiagSample = '';
   const results = await Promise.all(list.map(async c => ({ c, r: await probeTurnTcpCandidate(c, verifyIp, verifyHost, TURN_PROBE_TIMEOUT_MS) })));
   for (const { c, r } of results) {
     if (r.ok && r.node) {
       alive.push(r.node);
+      if (!r.node.cc && !geoDiagSample && r.geoDiag) geoDiagSample = r.geoDiag;
     } else {
       const reason = classifyTurnErr(r.err);
       let entry = failReasons.get(reason);
@@ -1227,7 +1245,7 @@ async function runTurnProbe(oldTurnList = []) {
     }
   }
   alive.sort((a, b) => a.rtt - b.rtt);
-  return { alive, probed: list.length, reprobed, failReasons };
+  return { alive, probed: list.length, reprobed, failReasons, geoDiagSample };
 }
 
 function printTurnProbeReport(turnRes) {
@@ -1520,6 +1538,7 @@ async function main() {
     const turnTopCc = Object.entries(turnByCc).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${k}:${v}`).join(' ');
     const turnReprobeTag = turnRes.reprobed ? `, 含历史补测 ${turnRes.reprobed}` : '';
     console.log(`  📡 TURN 探测完成: 存活 ${turnRes.alive.length}/${turnRes.probed}${turnReprobeTag}${turnTopCc ? ` (${turnTopCc})` : ''}`);
+    if (turnRes.geoDiagSample) console.log(`  ℹ️ [TURN GeoIP 诊断示例] ${turnRes.geoDiagSample}`);
     printTurnProbeReport(turnRes);
     if (turnRes.alive.length > 0 || oldTurnList.length > 0) {
       const oldTurnSet = new Set(oldTurnList.map(n => `${n.host}:${n.port}`));
