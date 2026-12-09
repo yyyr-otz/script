@@ -1145,7 +1145,7 @@ async function probeTurnTcpCandidate(cand, verifyIp, verifyHost, timeoutMs) {
     const geo = await new Promise((resolve, reject) => {
       const t = setTimeout(() => { try { tsock.destroy(); } catch {} reject(new Error('tls_timeout')); }, timeoutMs);
       const tsock = tls.connect({ socket: data, servername: verifyHost }, () => {
-        tsock.write(`GET ${verifyPath} HTTP/1.1\r\nHost: ${verifyHost}\r\nAccept: application/json\r\nUser-Agent: SubHub-Sync/3.4\r\nConnection: close\r\n\r\n`);
+        tsock.write(`GET ${verifyPath} HTTP/1.1\r\nHost: ${verifyHost}\r\nAccept: application/json\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n`);
       });
       let raw = '';
       tsock.on('data', chunk => {
@@ -1191,14 +1191,12 @@ async function probeTurnTcpCandidate(cand, verifyIp, verifyHost, timeoutMs) {
 async function runTurnProbe(oldTurnList = []) {
   const { list, reprobed } = await fetchTurnCandidates(oldTurnList);
   if (!list.length) return { alive: [], probed: 0, reprobed: 0, failReasons: new Map() };
-  let verifyHost = 'ipinfo.io';
+  let verifyHost = 'api.ipapi.is';
   let verifyIp = '';
-  for (const h of ['ipinfo.io', 'api.ipapi.is']) {
-    try {
-      const res = await dns.lookup(h, { family: 4 });
-      if (res?.address) { verifyHost = h; verifyIp = res.address; break; }
-    } catch {}
-  }
+  try {
+    const res = await dns.lookup(verifyHost, { family: 4 });
+    verifyIp = res?.address || '';
+  } catch {}
   if (!verifyIp) {
     verifyHost = 'cloudflare.com';
     verifyIp = '1.1.1.1';
