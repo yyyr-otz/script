@@ -903,8 +903,88 @@ run_task() {
   esac
 }
 
+# ==================== SubHub 同步与环境准备 ====================
+run_subhub_sync() {
+  echo "=========================================================="
+  echo "阶段 0: SubHub KV 与 SSTP 探测同步..."
+  echo "=========================================================="
+
+  local repo="${GH_REPO:-${GITHUB_REPOSITORY:-}}"
+  local ref="${GH_REF:-${GITHUB_REF_NAME:-main}}"
+
+  if [[ ! -f "subhub_sync.mjs" ]]; then
+    if [[ -z "$repo" ]]; then
+      echo "❌ 缺少 subhub_sync.mjs 且未设置 GH_REPO" >&2
+      exit 1
+    fi
+    echo "==> 按需拉取 subhub_sync.mjs (ref: ${ref})..."
+    curl -fsSL -H "Authorization: Bearer ${GH_TOKEN:-${GITHUB_TOKEN:-}}"       -H "Accept: application/vnd.github.raw"       "https://api.github.com/repos/${repo}/contents/subhub_sync.mjs?ref=${ref}"       -o "subhub_sync.mjs"
+    echo "✅ 已拉取 subhub_sync.mjs"
+  fi
+
+  echo "==> 下载上次 SubHub Release 哈希记录 (subhub_hashes.json)..."
+  if gh release download subhub-data -R "$repo" -p "subhub_hashes.json" --clobber 2>/dev/null; then
+    echo "✅ 已加载上次的 subhub_hashes.json"
+  else
+    echo "ℹ️ 未找到历史哈希记录，初始化为空"
+    echo "{}" > subhub_hashes.json
+  fi
+
+  echo "==> 执行 node subhub_sync.mjs..."
+  node subhub_sync.mjs
+
+  if [[ -f "dist/subhub/subhub_hashes.json" ]]; then
+    echo "==> 上传 SubHub 变动资产到 Release (subhub-data)..."
+    if ! gh release view subhub-data -R "$repo" >/dev/null 2>&1; then
+      echo "📦 首次创建 Release: subhub-data"
+      gh release create subhub-data -R "$repo" --target "$ref"         --title "SubHub 数据池"         --notes "自动同步的 SSTP 节点池、优选 IP 与 CIDR 热库/永续池"
+    fi
+    gh release upload subhub-data dist/subhub/* -R "$repo" --clobber
+    echo "✅ SubHub Release 资产上传完成"
+  fi
+}
+
+ensure_release_tools() {
+  if ! command -v unzip >/dev/null 2>&1; then
+    echo "📦 检测到缺少 unzip，正在安装..."
+    sudo apt-get update -qq && sudo apt-get install -y -qq unzip
+    echo "✅ unzip 安装完成"
+  fi
+}
+
 # ==================== 主流程控制 ====================
 main() {
+  local raw_target="${TARGET:-all}"
+  local run_subhub="false"
+  local run_release="false"
+  local release_target="all"
+
+  if [[ "$raw_target" == "all" ]]; then
+    run_subhub="true"
+    run_release="true"
+    release_target="all"
+  elif [[ "$raw_target" == "subhub" ]]; then
+    run_subhub="true"
+  elif [[ "$raw_target" == "release" ]]; then
+    run_release="true"
+    release_target="all"
+  else
+    run_release="true"
+    release_target="$raw_target"
+  fi
+
+  echo "📋 执行计划: target=${raw_target} | SubHub=${run_subhub} | Release=${run_release} (${release_target})"
+
+  if [[ "$run_subhub" == "true" ]]; then
+    run_subhub_sync
+  fi
+
+  if [[ "$run_release" != "true" ]]; then
+    echo "✅ 仅执行 SubHub 同步完成，跳过软件与规则构建。"
+    return 0
+  fi
+
+  ensure_release_tools
   init_release_json
 
   echo "=========================================================="
@@ -912,7 +992,7 @@ main() {
   echo "=========================================================="
 
   local clean_target
-  clean_target=$(echo "$TARGET" | tr ',' ' ' | xargs)
+  clean_target=$(echo "$release_target" | tr ',' ' ' | xargs)
 
   local tasks_to_run=()
   if [[ -z "$clean_target" || "$clean_target" == "all" ]]; then
