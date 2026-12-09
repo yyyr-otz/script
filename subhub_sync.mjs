@@ -969,8 +969,8 @@ function createStunReader(sock) {
 
 const COUNTRY_NAME_TO_CC = {
   'united states': 'US', 'united states of america': 'US', 'usa': 'US',
-  'china': 'CN', 'hong kong': 'HK', 'macao': 'MO', 'macau': 'MO', 'taiwan': 'TW',
-  'japan': 'JP', 'south korea': 'KR', 'korea': 'KR', 'republic of korea': 'KR', 'korea, republic of': 'KR',
+  'china': 'CN', 'hong kong': 'HK', 'macao': 'MO', 'macau': 'MO', 'taiwan': 'TW', 'taiwan, province of china': 'TW', 'chinese taipei': 'TW', '中華民國': 'TW', '台湾': 'TW',
+  'japan': 'JP', 'south korea': 'KR', 'korea': 'KR', 'korea (south)': 'KR', 'republic of korea': 'KR', 'korea, republic of': 'KR', '韩国': 'KR',
   'singapore': 'SG', 'germany': 'DE', 'france': 'FR', 'united kingdom': 'GB', 'uk': 'GB', 'great britain': 'GB',
   'russia': 'RU', 'russian federation': 'RU', 'netherlands': 'NL', 'the netherlands': 'NL',
   'canada': 'CA', 'australia': 'AU', 'india': 'IN', 'brazil': 'BR', 'poland': 'PL',
@@ -1715,6 +1715,22 @@ function printProxiflyProbeReport(proxyRes) {
   }
 }
 
+function buildOutboundPoolSummary(pools = {}) {
+  const summary = { total: 0 };
+  for (const [proto, arr] of Object.entries(pools)) {
+    const list = Array.isArray(arr) ? arr : [];
+    const ccCount = {};
+    for (const n of list) {
+      const cc = String(n?.cc || '').trim().toUpperCase() || 'UNKNOWN';
+      ccCount[cc] = (ccCount[cc] || 0) + 1;
+    }
+    const sortedCc = Object.fromEntries(Object.entries(ccCount).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])));
+    summary[proto] = { total: list.length, countries: sortedCc };
+    summary.total += list.length;
+  }
+  return summary;
+}
+
 function formatOutboundPoolReleaseJson(poolData) {
   const lines = [
     '{',
@@ -1722,8 +1738,14 @@ function formatOutboundPoolReleaseJson(poolData) {
     `  "updated": ${JSON.stringify(poolData.updated)},`,
     `  "source": ${JSON.stringify(poolData.source)},`,
     `  "countries": ${JSON.stringify(poolData.countries)},`,
-    '  "pools": {'
+    '  "summary": {'
   ];
+  const sumEntries = Object.entries(poolData.summary || {});
+  sumEntries.forEach(([k, v], idx) => {
+    const comma = idx < sumEntries.length - 1 ? ',' : '';
+    lines.push(`    ${JSON.stringify(k)}: ${JSON.stringify(v)}${comma}`);
+  });
+  lines.push('  },', '  "pools": {');
   const entries = Object.entries(poolData.pools || {});
   entries.forEach(([proto, arr], idx) => {
     const comma = idx < entries.length - 1 ? ',' : '';
@@ -2004,19 +2026,21 @@ async function main() {
   }
 
   if (nextSstpList.length > 0 || nextTurnList.length > 0 || nextHttpList.length > 0 || nextHttpsList.length > 0 || nextSocks5List.length > 0) {
+    const nextPools = {
+      ...(oldPool?.pools || {}),
+      sstp: nextSstpList,
+      turn: nextTurnList,
+      http: nextHttpList,
+      https: nextHttpsList,
+      socks5: nextSocks5List
+    };
     const poolData = {
       version: 1,
       updated: nowMs,
       source: nextSstpSource,
       countries: DEFAULT_SSTP_COUNTRIES,
-      pools: {
-        ...(oldPool?.pools || {}),
-        sstp: nextSstpList,
-        turn: nextTurnList,
-        http: nextHttpList,
-        https: nextHttpsList,
-        socks5: nextSocks5List
-      }
+      summary: buildOutboundPoolSummary(nextPools),
+      pools: nextPools
     };
     const statLabel = `SSTP=${nextSstpList.length}, TURN=${nextTurnList.length}, HTTP=${nextHttpList.length}, HTTPS=${nextHttpsList.length}, SOCKS5=${nextSocks5List.length}`;
     if (poolDirty || FORCE_UPDATE) {
