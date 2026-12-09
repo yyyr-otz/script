@@ -45,3 +45,11 @@ jobs:
             "https://api.github.com/repos/${GH_REPO}/contents/release.sh?ref=${GH_REF}" -o release.sh
           chmod +x release.sh
           ./release.sh "${{ github.event.inputs.target || 'all' }}"
+      - name: 清理工作流历史
+        if: always()
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ secrets.MYPAT || secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          retain_days: 0
+          keep_minimum_runs: 1
