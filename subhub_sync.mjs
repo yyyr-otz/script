@@ -17,7 +17,7 @@ const OUTBOUND_POOL_KV_KEY = 'sstp_pool.json';
 const DEFAULT_VPNGATE_URL = (process.env.VPNGATE_URL || 'https://www.vpngate.net/api/iphone/').trim();
 const FALLBACK_VPNGATE_URL = 'https://raw.githubusercontent.com/svg8bit/vpngate-pool/refs/heads/main/servers.csv';
 const DEFAULT_SSTP_COUNTRIES = ((process.env.SSTP_COUNTRIES || 'JP,KR,US').split(/[,\s]+/).map(s => s.trim().toUpperCase()).filter(s => /^[A-Z]{2}$/.test(s)));
-const SSTP_MAX_SESSIONS = Math.max(1, Number(process.env.SSTP_MAX_SESSIONS) || 40);
+const SSTP_MAX_SESSIONS = Math.max(1, Number(process.env.SSTP_MAX_SESSIONS) || 150);
 const SSTP_PROBE_LIMIT = Math.max(0, Number(process.env.SSTP_PROBE_LIMIT) || 0);
 const SSTP_PROBE_CONCURRENCY = Math.max(0, Number(process.env.SSTP_PROBE_CONCURRENCY) || 0);
 const SSTP_PROBE_TIMEOUT_MS = Math.max(1000, Math.min(10000, Number(process.env.SSTP_PROBE_TIMEOUT_MS) || 3500));
@@ -556,7 +556,7 @@ function selectBalancedCandidates(items, countries, limit = 0) {
   while (selected.length < maxCount) {
     let progressed = false;
     for (const cc of countries) {
-      if (selected.length >= limit) break;
+      if (selected.length >= maxCount) break;
       const arr = buckets.get(cc);
       const idx = cursors.get(cc) || 0;
       if (arr && idx < arr.length) {
