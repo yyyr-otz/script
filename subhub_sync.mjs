@@ -431,7 +431,8 @@ function parseVpngateCsvLine(line) {
 }
 
 function parseVpngateCandidates(csvText, allowedCountries, maxSessions) {
-  if (!csvText) return [];
+  const stats = { totalRows: 0, badIp: 0, publicSkip: 0, wrongCountry: 0, overSessions: 0, dupIp: 0, kept: 0 };
+  if (!csvText) return { items: [], stats };
   const allowedSet = new Set(allowedCountries);
   const seenIp = new Set();
   const items = [];
@@ -440,37 +441,107 @@ function parseVpngateCandidates(csvText, allowedCountries, maxSessions) {
     if (!line || line.startsWith('*') || line.startsWith('#')) continue;
     const cols = parseVpngateCsvLine(line);
     if (cols.length < 8) continue;
+    stats.totalRows++;
     const hostName = (cols[0] || '').trim();
     const ip = (cols[1] || '').trim();
     const cc = (cols[6] || '').trim().toUpperCase();
-    if (!ip || !isPublicIPv4(ip)) continue;
-    if (hostName.toLowerCase().startsWith('public') || ip.startsWith('219.100.37.')) continue;
-    if (!allowedSet.has(cc)) continue;
+    if (!ip || !isPublicIPv4(ip)) { stats.badIp++; continue; }
+    if (hostName.toLowerCase().startsWith('public') || ip.startsWith('219.100.37.')) { stats.publicSkip++; continue; }
+    if (!allowedSet.has(cc)) { stats.wrongCountry++; continue; }
     const sessions = parseInt(cols[7], 10);
-    if (Number.isFinite(sessions) && sessions > maxSessions) continue;
-    if (seenIp.has(ip)) continue;
+    if (Number.isFinite(sessions) && sessions > maxSessions) { stats.overSessions++; continue; }
+    if (seenIp.has(ip)) { stats.dupIp++; continue; }
     seenIp.add(ip);
     let port = 443;
+    let guessed443 = false;
     if (cols[14]) {
       try {
         const ovpn = Buffer.from(cols[14].trim(), 'base64').toString('utf8');
-        if (/^\s*proto\s+udp/im.test(ovpn) && !/^\s*proto\s+tcp/im.test(ovpn)) continue;
-        const pm = ovpn.match(/^\s*remote\s+\S+\s+(\d+)/m);
-        if (pm) {
-          const p = parseInt(pm[1], 10);
-          if (p >= 1 && p <= 65535) port = p;
+        const isUdpOnly = /^\s*proto\s+udp/im.test(ovpn) && !/^\s*proto\s+tcp/im.test(ovpn);
+        if (isUdpOnly) {
+          guessed443 = true;
+        } else {
+          const pm = ovpn.match(/^\s*remote\s+\S+\s+(\d+)/m);
+          if (pm) {
+            const p = parseInt(pm[1], 10);
+            if (p >= 1 && p <= 65535) port = p;
+          }
         }
       } catch {}
     }
+    stats.kept++;
     items.push({
-      hostName, ip, port, cc,
+      hostName, ip, port, cc, guessed443,
       score: Number(cols[2]) || 0,
       ping: Number.isFinite(Number(cols[3])) && Number(cols[3]) >= 0 ? Number(cols[3]) : 999,
       speed: Number(cols[4]) || 0,
       sessions: Number.isFinite(sessions) ? sessions : 0
     });
   }
-  return items;
+  return { items, stats };
+}
+
+function parseVpngateHtmlCandidates(htmlText, allowedCountries, maxSessions) {
+  const stats = { totalRows: 0, noSstp: 0, wrongCountry: 0, publicSkip: 0, overSessions: 0, kept: 0 };
+  if (!htmlText) return { items: [], stats };
+  const allowedSet = new Set(allowedCountries);
+  const items = [];
+  const rows = htmlText.match(/<tr[^>]*>[\s\S]*?<\/tr>/gi) || [];
+  for (const row of rows) {
+    if (!row.includes('.opengw.net') || !row.includes('/flags/')) continue;
+    stats.totalRows++;
+    const ccMatch = row.match(/\/flags\/([A-Z]{2})\.png/i);
+    const cc = ccMatch ? ccMatch[1].toUpperCase() : '';
+    const sstpCellMatch = row.match(/<td[^>]*>(?:(?!<\/td>)[\s\S])*?howto_sstp\.aspx(?:(?!<\/td>)[\s\S])*?<\/td>/i);
+    if (!sstpCellMatch) { stats.noSstp++; continue; }
+    const sstpCellPlain = sstpCellMatch[0].replace(/<wbr\s*\/?>/gi, '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/gi, ' ').replace(/\s+/g, ' ');
+    const sstpHostMatch = sstpCellPlain.match(/([a-z0-9.-]+\.opengw\.net)(?:\s*:\s*(\d{1,5}))?/i);
+    if (!sstpHostMatch) { stats.noSstp++; continue; }
+
+    const plain = row.replace(/<wbr\s*\/?>/gi, '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/gi, ' ').replace(/\s+/g, ' ').trim();
+    const ipMatch = plain.match(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/);
+    if (!ipMatch) continue;
+    const ip = ipMatch[1];
+    if (!isPublicIPv4(ip)) continue;
+
+    const hostName = sstpHostMatch[1].replace(/\.opengw\.net$/i, '');
+    const port = sstpHostMatch[2] ? parseInt(sstpHostMatch[2], 10) : 443;
+    if (hostName.toLowerCase().startsWith('public') || ip.startsWith('219.100.37.')) { stats.publicSkip++; continue; }
+    if (!cc || !allowedSet.has(cc)) { stats.wrongCountry++; continue; }
+
+    const sessMatch = plain.match(/(\d+)\s*(?:sessions?|会话|セッション)/i);
+    const sessions = sessMatch ? parseInt(sessMatch[1], 10) : 0;
+    if (Number.isFinite(sessions) && sessions > maxSessions) { stats.overSessions++; continue; }
+
+    const pingMatch = plain.match(/Ping:\s*(\d+)\s*ms/i);
+    const ping = pingMatch ? parseInt(pingMatch[1], 10) : 999;
+    const speedMatch = plain.match(/([\d.,]+)\s*Mbps/i);
+    const speed = speedMatch ? Math.round(parseFloat(speedMatch[1].replace(/,/g, '')) * 1e6) : 0;
+    const scoreMatch = plain.match(/([\d,]+)$/);
+    const score = scoreMatch ? parseInt(scoreMatch[1].replace(/,/g, ''), 10) : 0;
+
+    stats.kept++;
+    items.push({ hostName, ip, port: (port >= 1 && port <= 65535) ? port : 443, cc, score, ping, speed, sessions });
+  }
+  return { items, stats };
+}
+
+async function fetchVpngateHtml() {
+  const url = 'https://www.vpngate.net/en/';
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) SubHub-Sync/3.4' },
+        signal: AbortSignal.timeout(25000)
+      });
+      if (res.ok) {
+        const html = await res.text();
+        if (html.includes('.opengw.net')) return html;
+      }
+    } catch {}
+    if (attempt < 2) await new Promise(r => setTimeout(r, 2000));
+  }
+  return '';
 }
 
 function selectBalancedCandidates(items, countries, limit = 0) {
@@ -606,10 +677,35 @@ async function fetchSstpCsv() {
   return { csvText, sourceName };
 }
 
-async function runSstpProbe(csvText, sourceName, oldAliveList = []) {
-  if (!csvText) return { alive: [], sourceName, probed: 0, reprobed: 0, error: 'fetch_failed' };
-  const parsed = parseVpngateCandidates(csvText, DEFAULT_SSTP_COUNTRIES, SSTP_MAX_SESSIONS);
-  const candidates = selectBalancedCandidates(parsed, DEFAULT_SSTP_COUNTRIES, SSTP_PROBE_LIMIT);
+async function runSstpProbe(csvText, sourceName, oldAliveList = [], htmlText = '') {
+  if (!csvText && !htmlText) return { alive: [], sourceName, probed: 0, reprobed: 0, error: 'fetch_failed' };
+  const csvRes = parseVpngateCandidates(csvText, DEFAULT_SSTP_COUNTRIES, SSTP_MAX_SESSIONS);
+  const htmlRes = parseVpngateHtmlCandidates(htmlText, DEFAULT_SSTP_COUNTRIES, SSTP_MAX_SESSIONS);
+  console.log(`  📋 [CSV 过滤漏斗] 源=${sourceName} | 总行=${csvRes.stats.totalRows} -> 保留=${csvRes.stats.kept} (非目标国=${csvRes.stats.wrongCountry}, public跳过=${csvRes.stats.publicSkip}, 会话>${SSTP_MAX_SESSIONS}=${csvRes.stats.overSessions}, 无效IP=${csvRes.stats.badIp})`);
+  if (htmlText) {
+    console.log(`  🌐 [HTML MS-SSTP] 总行=${htmlRes.stats.totalRows} -> 保留=${htmlRes.stats.kept} (非目标国=${htmlRes.stats.wrongCountry}, 无SSTP=${htmlRes.stats.noSstp}, public跳过=${htmlRes.stats.publicSkip}, 会话>${SSTP_MAX_SESSIONS}=${htmlRes.stats.overSessions})`);
+  }
+  const merged = [...csvRes.items];
+  const byIp = new Map();
+  merged.forEach((c, idx) => byIp.set(c.ip, idx));
+  const mergedSeen = new Set(merged.map(c => `${c.ip}:${c.port}`));
+  let htmlAdded = 0;
+  for (const h of htmlRes.items) {
+    const key = `${h.ip}:${h.port}`;
+    const prevIdx = byIp.get(h.ip);
+    if (prevIdx !== undefined && merged[prevIdx].guessed443 && h.port !== 443) {
+      mergedSeen.delete(`${merged[prevIdx].ip}:${merged[prevIdx].port}`);
+      merged[prevIdx] = { ...merged[prevIdx], port: h.port, guessed443: false };
+      mergedSeen.add(key);
+      htmlAdded++;
+    } else if (!mergedSeen.has(key)) {
+      mergedSeen.add(key);
+      merged.push(h);
+      htmlAdded++;
+    }
+  }
+  if (htmlAdded > 0) console.log(`  ➕ [HTML 补充] 去重后新增 ${htmlAdded} 个 MS-SSTP 候选`);
+  const candidates = selectBalancedCandidates(merged, DEFAULT_SSTP_COUNTRIES, SSTP_PROBE_LIMIT);
   const seen = new Set(candidates.map(c => `${c.ip}:${c.port}`));
   const allowedSet = new Set(DEFAULT_SSTP_COUNTRIES);
   let reprobed = 0;
@@ -891,7 +987,7 @@ async function main() {
   console.log('==> 3. 检查 SSTP 源表与节点可用性...');
   const oldPool = await kvGetJson(OUTBOUND_POOL_KV_KEY, {});
   const oldAliveList = Array.isArray(oldPool?.pools?.sstp) ? oldPool.pools.sstp : [];
-  const { csvText, sourceName } = await fetchSstpCsv();
+  const [{ csvText, sourceName }, htmlText] = await Promise.all([fetchSstpCsv(), fetchVpngateHtml()]);
   const csvHash = csvText ? sha256(csvText).slice(0, 12) : '';
   const prevCsvHash = srcMeta.__sstp_csv__?.h || '';
   const csvChanged = Boolean(csvHash && csvHash !== prevCsvHash);
@@ -907,7 +1003,7 @@ async function main() {
       srcMeta.__sstp_csv__ = { h: csvHash, c: nowIso };
       srcMetaDirty = true;
     }
-    const sstpRes = await runSstpProbe(csvText, sourceName, oldAliveList);
+    const sstpRes = await runSstpProbe(csvText, sourceName, oldAliveList, htmlText);
     const byCc = {};
     for (const n of sstpRes.alive) byCc[n.cc] = (byCc[n.cc] || 0) + 1;
     const reprobeTag = sstpRes.reprobed ? `, 含历史补测 ${sstpRes.reprobed}` : '';
