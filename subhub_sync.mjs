@@ -137,7 +137,7 @@ function isPublicIPv4(addr) {
   if (b0 === 198 && (b1 === 18 || b1 === 19 || (b1 === 51 && b2 === 100))) return false;
   if (b0 === 203 && b1 === 0 && b2 === 113) return false;
   return true;
-  }
+}
 
 const toIPv4Subnet24 = ip => {
   const p = ip.split('.');
@@ -634,14 +634,102 @@ async function runSstpProbe(csvText, sourceName, oldAliveList = []) {
     });
   }
   const alive = [];
+  const failReasons = new Map();
+  const ccStats = new Map();
+  const ensureCc = cc => {
+    let s = ccStats.get(cc);
+    if (!s) { s = { total: 0, ok: 0, fail: 0 }; ccStats.set(cc, s); }
+    return s;
+  };
+  const classifyErr = err => {
+    const msg = String(err || 'unknown').trim();
+    if (/^(timeout|socket_timeout)$/i.test(msg)) return '超时 (timeout)';
+    if (/ECONNREFUSED/i.test(msg)) return '连接被拒绝 (ECONNREFUSED)';
+    if (/ECONNRESET|hang up|^eof$/i.test(msg)) return '连接重置/断开 (RESET/EOF)';
+    if (/EHOSTUNREACH|ENETUNREACH/i.test(msg)) return '路由不可达 (UNREACH)';
+    if (/^HTTP\/1\.[01]\s+\d+/i.test(msg)) return `非200响应 (${msg.slice(0, 20)})`;
+    if (/non-200/i.test(msg)) return '非200响应 (non-200)';
+    if (/TLS|SSL|CERT|ERR_TLS|wrong version|handshake/i.test(msg)) return 'TLS 握手失败';
+    return msg.slice(0, 32);
+  };
   const step = SSTP_PROBE_CONCURRENCY > 0 ? SSTP_PROBE_CONCURRENCY : Math.max(1, candidates.length);
   for (let i = 0; i < candidates.length; i += step) {
     const batch = candidates.slice(i, i + step);
-    const results = await Promise.all(batch.map(c => probeSstpCandidate(c, SSTP_PROBE_TIMEOUT_MS)));
-    for (const r of results) if (r.ok && r.node) alive.push(r.node);
+    const results = await Promise.all(batch.map(async c => ({ c, r: await probeSstpCandidate(c, SSTP_PROBE_TIMEOUT_MS) })));
+    for (const { c, r } of results) {
+      const st = ensureCc(c.cc);
+      st.total++;
+      if (r.ok && r.node) {
+        st.ok++;
+        alive.push(r.node);
+      } else {
+        st.fail++;
+        const reason = classifyErr(r.err);
+        let entry = failReasons.get(reason);
+        if (!entry) { entry = { count: 0, samples: [] }; failReasons.set(reason, entry); }
+        entry.count++;
+        if (entry.samples.length < 3) entry.samples.push(`${c.ip}:${c.port}(${c.cc})`);
+      }
+    }
   }
   alive.sort((a, b) => (b.score - a.score) || (a.rtt - b.rtt));
-  return { alive, sourceName, probed: candidates.length, reprobed };
+  return { alive, sourceName, probed: candidates.length, reprobed, failReasons, ccStats };
+}
+
+function printSstpProbeReport(sstpRes) {
+  const { alive, probed, ccStats, failReasons } = sstpRes;
+  const failedTotal = Math.max(0, probed - alive.length);
+  const visLen = s => [...String(s)].reduce((n, ch) => n + (/[\u2E80-\u9FFF\uFF00-\uFFEF]/.test(ch) ? 2 : 1), 0);
+  const pad = (s, w) => {
+    const str = String(s);
+    return str + ' '.repeat(Math.max(0, w - visLen(str)));
+  };
+
+  console.log('  ┌──────────┬────────┬────────┬────────┬──────────┐');
+  console.log('  │ 地区     │ 候选   │ 存活   │ 失败   │ 存活率   │');
+  console.log('  ├──────────┼────────┼────────┼────────┼──────────┤');
+  for (const [cc, st] of [...(ccStats || new Map()).entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const rate = st.total ? `${((st.ok / st.total) * 100).toFixed(1)}%` : '0.0%';
+    console.log(`  │ ${pad(cc, 8)} │ ${pad(st.total, 6)} │ ${pad(st.ok, 6)} │ ${pad(st.fail, 6)} │ ${pad(rate, 8)} │`);
+  }
+  console.log('  └──────────┴────────┴────────┴────────┴──────────┘');
+
+  const sortedFails = [...(failReasons || new Map()).entries()].sort((a, b) => b[1].count - a[1].count);
+  if (sortedFails.length > 0) {
+    console.log('  ┌──────────────────────────────────┬──────┬────────┬─────────────────────────────────────────────┐');
+    console.log('  │ 失败原因                         │ 数量 │ 占比   │ 示例节点                                    │');
+    console.log('  ├──────────────────────────────────┼──────┼────────┼─────────────────────────────────────────────┤');
+    for (const [reason, info] of sortedFails) {
+      const pct = failedTotal ? `${((info.count / failedTotal) * 100).toFixed(1)}%` : '0.0%';
+      const samples = info.samples.join(', ').slice(0, 43);
+      console.log(`  │ ${pad(reason, 32)} │ ${pad(info.count, 4)} │ ${pad(pct, 6)} │ ${pad(samples, 43)} │`);
+    }
+    console.log('  └──────────────────────────────────┴──────┴────────┴─────────────────────────────────────────────┘');
+  }
+
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    const md = [
+      '### SSTP 节点探测统计',
+      '',
+      `> 候选总数: **${probed}** | 存活: **${alive.length}** | 失败: **${failedTotal}**` + (sstpRes.reprobed ? ` | 历史补测: **${sstpRes.reprobed}**` : ''),
+      '',
+      '| 地区 | 候选 | 存活 | 失败 | 存活率 |',
+      '| --- | ---: | ---: | ---: | ---: |'
+    ];
+    for (const [cc, st] of [...(ccStats || new Map()).entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      const rate = st.total ? `${((st.ok / st.total) * 100).toFixed(1)}%` : '0.0%';
+      md.push(`| ${cc} | ${st.total} | ${st.ok} | ${st.fail} | ${rate} |`);
+    }
+    if (sortedFails.length > 0) {
+      md.push('', '| 失败原因 | 数量 | 占比 | 示例节点 |', '| --- | ---: | ---: | --- |');
+      for (const [reason, info] of sortedFails) {
+        const pct = failedTotal ? `${((info.count / failedTotal) * 100).toFixed(1)}%` : '0.0%';
+        md.push(`| ${reason} | ${info.count} | ${pct} | ${info.samples.join(', ')} |`);
+      }
+    }
+    md.push('');
+    try { fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md.join('\n') + '\n', 'utf8'); } catch {}
+  }
 }
 
 // ======================== 主同步流程 ========================
@@ -824,6 +912,7 @@ async function main() {
     for (const n of sstpRes.alive) byCc[n.cc] = (byCc[n.cc] || 0) + 1;
     const reprobeTag = sstpRes.reprobed ? `, 含历史补测 ${sstpRes.reprobed}` : '';
     console.log(`  📡 SSTP 探测完成: 存活 ${sstpRes.alive.length}/${sstpRes.probed}${reprobeTag} (${Object.entries(byCc).map(([k, v]) => `${k}:${v}`).join(' ') || '无'})`);
+    printSstpProbeReport(sstpRes);
     if (sstpRes.alive.length > 0) {
       const oldSet = new Set(oldAliveList.map(n => `${n.host}:${n.port}`));
       const newSet = new Set(sstpRes.alive.map(n => `${n.host}:${n.port}`));
