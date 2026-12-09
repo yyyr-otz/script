@@ -1203,16 +1203,22 @@ async function probeTurnTcpCandidate(cand, verifyIp, verifyHost, timeoutMs) {
           if (decoded) body = decoded;
         }
         let cc = '';
+        let rawCountry = '';
         try {
           const j = JSON.parse(body);
-          cc = normalizeCountryCode(j?.location?.country_code || j?.country_code || j?.location?.country || j?.country);
+          const rawName = String(j?.location?.country || j?.country || '').trim();
+          cc = normalizeCountryCode(j?.location?.country_code || j?.country_code || rawName);
+          if (!cc && rawName) rawCountry = rawName;
         } catch {
           const m = body.match(/"country_code"\s*:\s*"([A-Z]{2})"/i)
             || body.match(/"country"\s*:\s*"([^"]+)"/i)
             || body.match(/^loc=([A-Z]{2})$/m);
-          if (m) cc = normalizeCountryCode(m[1]);
+          if (m) {
+            cc = normalizeCountryCode(m[1]);
+            if (!cc) rawCountry = String(m[1] || '').trim();
+          }
         }
-        resolve({ cc, geoDiag: cc ? '' : `${head.split('\r\n')[0]} | ${body.replace(/\s+/g, ' ').slice(0, 100)}` });
+        resolve({ cc, rawCountry, geoDiag: (cc || rawCountry) ? '' : `${head.split('\r\n')[0]} | ${body.replace(/\s+/g, ' ').slice(0, 100)}` });
       });
       tsock.on('error', err => { clearTimeout(t); reject(err); });
     });
@@ -1220,6 +1226,7 @@ async function probeTurnTcpCandidate(cand, verifyIp, verifyHost, timeoutMs) {
     close();
     return {
       ok: true,
+      rawCountry: geo.rawCountry || '',
       geoDiag: geo.geoDiag || '',
       node: {
         host: cand.host,
@@ -1263,11 +1270,15 @@ async function runTurnProbe(oldTurnList = []) {
 
   const alive = [];
   const failReasons = new Map();
+  const unmappedCountries = new Map();
   let geoDiagSample = '';
   const results = await Promise.all(list.map(async c => ({ c, r: await probeTurnTcpCandidate(c, verifyIp, verifyHost, TURN_PROBE_TIMEOUT_MS) })));
   for (const { c, r } of results) {
     if (r.ok && r.node) {
       alive.push(r.node);
+      if (!r.node.cc && r.rawCountry) {
+        unmappedCountries.set(r.rawCountry, (unmappedCountries.get(r.rawCountry) || 0) + 1);
+      }
       if (!r.node.cc && !geoDiagSample && r.geoDiag) geoDiagSample = r.geoDiag;
     } else {
       const reason = classifyTurnErr(r.err);
@@ -1278,7 +1289,7 @@ async function runTurnProbe(oldTurnList = []) {
     }
   }
   alive.sort((a, b) => a.rtt - b.rtt);
-  return { alive, probed: list.length, reprobed, failReasons, geoDiagSample };
+  return { alive, probed: list.length, reprobed, failReasons, unmappedCountries, geoDiagSample };
 }
 
 function printTurnProbeReport(turnRes) {
@@ -1315,6 +1326,14 @@ function printTurnProbeReport(turnRes) {
       console.log(`  │ ${pad(cc, 12)} │ ${pad(cnt, 4)} │ ${pad(pct, 6)} │`);
     }
     console.log('  └──────────────┴──────┴────────┘');
+    if (sortedCc.length > maxRows) {
+      const restList = sortedCc.slice(maxRows).map(([c, n]) => `${c}:${n}`).join(' ');
+      console.log(`  📌 其他(${sortedCc.length - maxRows}国) 明细: ${restList}`);
+    }
+  }
+  if (turnRes.unmappedCountries?.size > 0) {
+    const unmappedList = [...turnRes.unmappedCountries.entries()].sort((a, b) => b[1] - a[1]).map(([name, cnt]) => `${name}(${cnt})`).join(', ');
+    console.log(`  ℹ️ [未映射国家全称] ${unmappedList}`);
   }
 
   if (sortedFails.length > 0) {
