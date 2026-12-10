@@ -43,7 +43,11 @@ const PROXY_COUNTRIES = (
 ).map(s => s.trim().toUpperCase()).map(s => s === 'UK' ? 'GB' : s).filter(s => /^[A-Z]{2}$/.test(s));
 const PROXY_PROBE_TIMEOUT_MS = Math.max(1500, Math.min(10000, Number(process.env.PROXY_PROBE_TIMEOUT_MS) || 3500));
 const PROXY_PROBE_CONCURRENCY = Math.max(20, Math.min(400, Number(process.env.PROXY_PROBE_CONCURRENCY) || 180));
+const PROXY_GEOIP_VERIFY = process.env.PROXY_GEOIP_VERIFY !== 'false' && process.env.PROXY_GEOIP_VERIFY !== '0';
+const PROXY_GEOIP_TIMEOUT_MS = Math.max(2000, Math.min(12000, Number(process.env.PROXY_GEOIP_TIMEOUT_MS) || 4500));
+const PROXY_GEOIP_CONCURRENCY = Math.max(5, Math.min(120, Number(process.env.PROXY_GEOIP_CONCURRENCY) || 40));
 const PROXY_MAX_PER_COUNTRY = Math.max(0, Number(process.env.PROXY_MAX_PER_COUNTRY) || 0);
+
 
 const HOT_POOL_MAX_V4 = 2000;
 const HOT_POOL_MAX_V48 = 1000;
@@ -1006,7 +1010,10 @@ const COUNTRY_NAME_TO_CC = {
 function normalizeCountryCode(val) {
   const s = String(val || '').trim();
   if (!s) return '';
-  if (/^[A-Za-z]{2}$/.test(s)) return s.toUpperCase();
+  if (/^[A-Za-z]{2}$/.test(s)) {
+    const u = s.toUpperCase();
+    return u === 'UK' ? 'GB' : u;
+  }
   return COUNTRY_NAME_TO_CC[s.toLowerCase()] || '';
 }
 
@@ -1598,6 +1605,206 @@ async function probeSocks5Candidate(cand, targetIp, timeoutMs) {
   }
 }
 
+function decodeChunkedBody(buf) {
+  let pos = 0;
+  const parts = [];
+  while (pos < buf.length) {
+    const lineEnd = buf.indexOf('\r\n', pos);
+    if (lineEnd === -1) break;
+    const sizeHex = buf.subarray(pos, lineEnd).toString('ascii').split(';')[0].trim();
+    const size = parseInt(sizeHex, 16);
+    if (!Number.isFinite(size) || size < 0) break;
+    pos = lineEnd + 2;
+    if (size === 0) break;
+    if (pos + size > buf.length) {
+      parts.push(buf.subarray(pos));
+      break;
+    }
+    parts.push(buf.subarray(pos, pos + size));
+    pos += size + 2;
+  }
+  return Buffer.concat(parts);
+}
+
+async function openTunnelForGeoip(cand, proto, targetHost, targetPort, timeoutMs) {
+  if (proto === 'socks5') {
+    const sock = await connectTcpWithTimeout(cand.host, cand.port, timeoutMs);
+    let buf = Buffer.alloc(0);
+    let waiter = null;
+    const readBytes = (n, ms) => new Promise((res, rej) => {
+      const check = () => {
+        if (buf.length >= n) {
+          const out = buf.subarray(0, n);
+          buf = buf.subarray(n);
+          const w = waiter; waiter = null;
+          if (w) clearTimeout(w.t);
+          res(out);
+          return true;
+        }
+        return false;
+      };
+      const t = setTimeout(() => { waiter = null; rej(new Error('geoip_socks_timeout')); }, ms);
+      waiter = { check, rej, t };
+      check();
+    });
+    const onData = chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      if (waiter) waiter.check();
+    };
+    const onErr = err => { if (waiter) { const w = waiter; waiter = null; clearTimeout(w.t); w.rej(err); } };
+    const onEnd = () => { if (waiter) { const w = waiter; waiter = null; clearTimeout(w.t); w.rej(new Error('geoip_socks_eof')); } };
+    sock.on('data', onData);
+    sock.once('error', onErr);
+    sock.once('end', onEnd);
+
+    const hasAuth = Boolean(cand.user || cand.pass);
+    sock.write(hasAuth ? Buffer.from([5, 2, 0, 2]) : Buffer.from([5, 1, 0]));
+    const greet = await readBytes(2, timeoutMs);
+    if (greet[0] !== 5) throw new Error('geoip_non_socks5');
+    if (greet[1] === 2) {
+      if (!hasAuth) throw new Error('geoip_auth_required');
+      const u = Buffer.from(cand.user);
+      const p = Buffer.from(cand.pass);
+      sock.write(Buffer.concat([Buffer.from([1, u.length]), u, Buffer.from([p.length]), p]));
+      const ares = await readBytes(2, timeoutMs);
+      if (ares[1] !== 0) throw new Error('geoip_auth_failed');
+    } else if (greet[1] !== 0) {
+      throw new Error(`geoip_socks_method_${greet[1]}`);
+    }
+
+    const hostBuf = Buffer.from(targetHost, 'ascii');
+    const req = Buffer.concat([
+      Buffer.from([5, 1, 0, 3, hostBuf.length]),
+      hostBuf,
+      Buffer.from([(targetPort >> 8) & 0xff, targetPort & 0xff])
+    ]);
+    sock.write(req);
+    const rep = await readBytes(4, timeoutMs);
+    if (rep[0] !== 5 || rep[1] !== 0) throw new Error(`geoip_socks_rep_${rep[1]}`);
+    const atyp = rep[3];
+    if (atyp === 1) await readBytes(6, timeoutMs);
+    else if (atyp === 4) await readBytes(18, timeoutMs);
+    else if (atyp === 3) {
+      const lenBuf = await readBytes(1, timeoutMs);
+      await readBytes(lenBuf[0] + 2, timeoutMs);
+    }
+    sock.off('data', onData);
+    sock.off('error', onErr);
+    sock.off('end', onEnd);
+    if (buf.length > 0) sock.unshift(buf);
+    return sock;
+  }
+
+  const sock = proto === 'https'
+    ? await connectTlsWithTimeout(cand.host, cand.port, timeoutMs)
+    : await connectTcpWithTimeout(cand.host, cand.port, timeoutMs);
+  const authHdr = (cand.user || cand.pass)
+    ? `Proxy-Authorization: Basic ${Buffer.from(`${cand.user}:${cand.pass}`).toString('base64')}\r\n`
+    : '';
+  sock.write(`CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\n${authHdr}Proxy-Connection: keep-alive\r\n\r\n`);
+  await new Promise((resolve, reject) => {
+    let buf = Buffer.alloc(0);
+    const t = setTimeout(() => reject(new Error('geoip_connect_timeout')), timeoutMs);
+    const cleanup = () => {
+      clearTimeout(t);
+      sock.off('data', onData);
+      sock.off('error', onErr);
+      sock.off('end', onEnd);
+    };
+    const onErr = err => { cleanup(); reject(err); };
+    const onEnd = () => { cleanup(); reject(new Error('geoip_connect_eof')); };
+    const onData = chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      const idx = buf.indexOf('\r\n\r\n');
+      if (idx !== -1) {
+        const head = buf.subarray(0, idx).toString('utf8');
+        const rest = buf.subarray(idx + 4);
+        cleanup();
+        const m = (head.split('\r\n')[0] || '').match(/^HTTP\/1\.[01]\s+(\d{3})/i);
+        if (!m || m[1] !== '200') {
+          reject(new Error(`geoip_connect_${m ? m[1] : 'bad'}`));
+          return;
+        }
+        if (rest.length > 0) sock.unshift(rest);
+        resolve();
+      } else if (buf.length > 4096) {
+        cleanup();
+        reject(new Error('geoip_connect_head_overflow'));
+      }
+    };
+    sock.on('data', onData);
+    sock.once('error', onErr);
+    sock.once('end', onEnd);
+  });
+  return sock;
+}
+
+async function verifyProxyViaIpSb(cand, proto, timeoutMs) {
+  const t0 = Date.now();
+  let tunnel = null;
+  let tlsSock = null;
+  try {
+    tunnel = await openTunnelForGeoip(cand, proto, 'api.ip.sb', 443, timeoutMs);
+    tlsSock = await new Promise((resolve, reject) => {
+      const s = tls.connect({ socket: tunnel, servername: 'api.ip.sb', rejectUnauthorized: true });
+      const t = setTimeout(() => { try { s.destroy(); } catch {} reject(new Error('geoip_tls_timeout')); }, timeoutMs);
+      s.once('secureConnect', () => { clearTimeout(t); resolve(s); });
+      s.once('error', err => { clearTimeout(t); reject(err); });
+    });
+    tlsSock.write('GET /geoip HTTP/1.1\r\nHost: api.ip.sb\r\nUser-Agent: curl/8.5.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n');
+    const raw = await new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+      const t = setTimeout(() => reject(new Error('geoip_http_timeout')), timeoutMs);
+      const cleanup = () => {
+        clearTimeout(t);
+        tlsSock.off('data', onData);
+        tlsSock.off('error', onErr);
+        tlsSock.off('end', onEnd);
+      };
+      const onData = c => {
+        chunks.push(c);
+        total += c.length;
+        if (total > 65536) { cleanup(); resolve(Buffer.concat(chunks)); }
+      };
+      const onErr = err => { cleanup(); reject(err); };
+      const onEnd = () => { cleanup(); resolve(Buffer.concat(chunks)); };
+      tlsSock.on('data', onData);
+      tlsSock.once('error', onErr);
+      tlsSock.once('end', onEnd);
+    });
+    try { tlsSock.destroy(); } catch {}
+    try { tunnel.destroy(); } catch {}
+
+    const sep = raw.indexOf('\r\n\r\n');
+    if (sep === -1) return { ok: false, err: 'geoip_bad_http' };
+    const headStr = raw.subarray(0, sep).toString('utf8');
+    const statusMatch = (headStr.split('\r\n')[0] || '').match(/^HTTP\/1\.[01]\s+(\d{3})/i);
+    if (!statusMatch || statusMatch[1] !== '200') {
+      return { ok: false, err: `geoip_http_${statusMatch ? statusMatch[1] : 'bad'}` };
+    }
+    let bodyBuf = raw.subarray(sep + 4);
+    if (/transfer-encoding:\s*chunked/i.test(headStr)) {
+      bodyBuf = decodeChunkedBody(bodyBuf);
+    }
+    const json = JSON.parse(bodyBuf.toString('utf8').trim());
+    if (!json || typeof json !== 'object' || (!json.ip && !json.country_code)) {
+      return { ok: false, err: 'geoip_invalid_json' };
+    }
+    const cc = normalizeCountryCode(json.country_code) || normalizeCountryCode(cand.cc) || cand.cc;
+    const verifiedNode = {
+      ...cand,
+      cc,
+      rtt: Math.max(1, Date.now() - t0)
+    };
+    return { ok: true, node: verifiedNode };
+  } catch (e) {
+    try { tlsSock?.destroy(); } catch {}
+    try { tunnel?.destroy(); } catch {}
+    return { ok: false, err: e?.code || e?.message || 'geoip_error' };
+  }
+}
+
 async function runProxiflyProbe(oldPools = {}) {
   const { list, rawTotal, socks4Filtered, reprobed } = await fetchProxiflyCandidates(oldPools);
   const aliveByProto = { http: [], https: [], socks5: [] };
@@ -1642,6 +1849,35 @@ async function runProxiflyProbe(oldPools = {}) {
       }
     }
   }));
+
+  if (PROXY_GEOIP_VERIFY) {
+    const stage1Items = [];
+    for (const proto of ['http', 'https', 'socks5']) {
+      for (const n of aliveByProto[proto]) {
+        stage1Items.push({ proto, node: n });
+      }
+      aliveByProto[proto] = [];
+    }
+    if (stage1Items.length > 0) {
+      let gCursor = 0;
+      const gWorkers = Math.min(PROXY_GEOIP_CONCURRENCY, stage1Items.length);
+      await Promise.all(Array.from({ length: gWorkers }, async () => {
+        while (gCursor < stage1Items.length) {
+          const item = stage1Items[gCursor++];
+          const vr = await verifyProxyViaIpSb(item.node, item.proto, PROXY_GEOIP_TIMEOUT_MS);
+          if (vr.ok && vr.node) {
+            aliveByProto[item.proto].push(vr.node);
+          } else {
+            const reason = `GeoIP失败 (${String(vr.err || 'unknown').slice(0, 24)})`;
+            let entry = failReasons.get(reason);
+            if (!entry) { entry = { count: 0, samples: [] }; failReasons.set(reason, entry); }
+            entry.count++;
+            if (entry.samples.length < 3) entry.samples.push(`${item.proto}://${item.node.host}:${item.node.port}`);
+          }
+        }
+      }));
+    }
+  }
 
   // 全量保留存活节点（仅当显式设置 PROXY_MAX_PER_COUNTRY > 0 时裁剪），并统计 Actions 探测延迟
   for (const proto of ['http', 'https', 'socks5']) {
