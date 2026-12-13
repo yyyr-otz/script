@@ -1628,7 +1628,9 @@ function decodeChunkedBody(buf) {
 
 async function openTunnelForGeoip(cand, proto, targetHost, targetPort, timeoutMs) {
   if (proto === 'socks5') {
-    const sock = await connectTcpWithTimeout(cand.host, cand.port, timeoutMs);
+    let sock = null;
+    try {
+      sock = await connectTcpWithTimeout(cand.host, cand.port, timeoutMs);
     let buf = Buffer.alloc(0);
     let waiter = null;
     const readBytes = (n, ms) => new Promise((res, rej) => {
@@ -1691,13 +1693,19 @@ async function openTunnelForGeoip(cand, proto, targetHost, targetPort, timeoutMs
     sock.off('data', onData);
     sock.off('error', onErr);
     sock.off('end', onEnd);
-    if (buf.length > 0) sock.unshift(buf);
-    return sock;
+      if (buf.length > 0) sock.unshift(buf);
+      return sock;
+    } catch (err) {
+      try { sock?.destroy(); } catch {}
+      throw err;
+    }
   }
 
-  const sock = proto === 'https'
-    ? await connectTlsWithTimeout(cand.host, cand.port, timeoutMs)
-    : await connectTcpWithTimeout(cand.host, cand.port, timeoutMs);
+  let sock = null;
+  try {
+    sock = proto === 'https'
+      ? await connectTlsWithTimeout(cand.host, cand.port, timeoutMs)
+      : await connectTcpWithTimeout(cand.host, cand.port, timeoutMs);
   const authHdr = (cand.user || cand.pass)
     ? `Proxy-Authorization: Basic ${Buffer.from(`${cand.user}:${cand.pass}`).toString('base64')}\r\n`
     : '';
@@ -1737,6 +1745,10 @@ async function openTunnelForGeoip(cand, proto, targetHost, targetPort, timeoutMs
     sock.once('end', onEnd);
   });
   return sock;
+  } catch (err) {
+    try { sock?.destroy(); } catch {}
+    throw err;
+  }
 }
 
 async function verifyProxyViaIpSb(cand, proto, timeoutMs) {
@@ -2322,7 +2334,9 @@ async function main() {
   }
 }
 
-main().catch(err => {
+main().then(() => {
+  process.exit(0);
+}).catch(err => {
   console.error('❌ subhub_sync 执行失败:', err);
   process.exit(1);
 });
