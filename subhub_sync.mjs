@@ -42,6 +42,22 @@ const CIDR_BLACKLIST_V6 = [
   '2c0f:f248::/32',      // AFRINIC 非洲段
 ];
 
+// 域名 DoH 实时过滤配置（默认开启：仅保留解析到标准 Cloudflare 段的域名）
+const DOMAIN_FILTER_ENABLE = process.env.DOMAIN_FILTER_ENABLE !== 'false' && process.env.DOMAIN_FILTER_ENABLE !== '0';
+const DOMAIN_FILTER_CONCURRENCY = Math.max(10, Math.min(80, Number(process.env.DOMAIN_FILTER_CONCURRENCY) || 40));
+const DOMAIN_FILTER_TIMEOUT_MS = Math.max(1500, Math.min(10000, Number(process.env.DOMAIN_FILTER_TIMEOUT_MS) || 4000));
+// 域名额外排除的 CF 特殊/企业段（除上面 CIDR_BLACKLIST_V4/V6 外）
+const DOMAIN_EXTRA_BLACKLIST_V4 = [
+  '141.101.64.0/18',  // CF 老旧非主流段
+];
+const DOMAIN_EXTRA_BLACKLIST_V6 = [
+  '2a06:98c1:3200::/48', // CF 非主流段
+  '2606:4700:7::/48',    // CF 特殊低位段
+  '2606:4700:4b::/48',   // CF 低位非主力段
+  '2606:4700:78::/48',   // CF 企业/低位专用段
+  '2606:4700:90::/48',   // CF 企业/专用段
+];
+
 const OUT_DIR = path.resolve('dist/subhub');
 fs.mkdirSync(OUT_DIR, { recursive: true });
 
@@ -340,6 +356,145 @@ function purgeHotDictByBlacklist(dict, isV6) {
     out[cidr] = info;
   }
   return { dict: out, purged };
+}
+
+const CF_OFFICIAL_V4 = [
+  '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22',
+  '141.101.64.0/18', '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20',
+  '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13',
+  '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22'
+].map(c => {
+  const [ipStr, pStr] = c.split('/');
+  const base = ipv4ToUint32(ipStr);
+  const p = Number(pStr);
+  const mask = p === 0 ? 0 : ((0xffffffff << (32 - p)) >>> 0);
+  return { net: (base & mask) >>> 0, mask };
+});
+
+const CF_OFFICIAL_V6 = [
+  '2400:cb00::/32', '2606:4700::/32', '2803:f800::/32',
+  '2405:b500::/32', '2405:8100::/32', '2a06:98c0::/29', '2c0f:f248::/32'
+].map(c => {
+  const [ipStr, pStr] = c.split('/');
+  const base = ipv6ToBigInt(ipStr);
+  const p = Number(pStr);
+  const allOnes = (1n << 128n) - 1n;
+  const mask = p === 0 ? 0n : ((allOnes << BigInt(128 - p)) & allOnes);
+  return { net: base & mask, mask };
+});
+
+const COMPILED_DOM_EXTRA_V4 = DOMAIN_EXTRA_BLACKLIST_V4.map(c => {
+  const [ipStr, pStr] = c.split('/');
+  const base = ipv4ToUint32(ipStr);
+  const p = Number(pStr);
+  const mask = p === 0 ? 0 : ((0xffffffff << (32 - p)) >>> 0);
+  return { net: (base & mask) >>> 0, mask };
+});
+
+const COMPILED_DOM_EXTRA_V6 = DOMAIN_EXTRA_BLACKLIST_V6.map(c => {
+  const [ipStr, pStr] = c.split('/');
+  const base = ipv6ToBigInt(ipStr);
+  const p = Number(pStr);
+  const allOnes = (1n << 128n) - 1n;
+  const mask = p === 0 ? 0n : ((allOnes << BigInt(128 - p)) & allOnes);
+  return { net: base & mask, mask };
+});
+
+function isCfOfficialV4(addr) {
+  const v = ipv4ToUint32(addr);
+  return v !== null && CF_OFFICIAL_V4.some(r => ((v & r.mask) >>> 0) === r.net);
+}
+
+function isCfOfficialV6(addr) {
+  const v = ipv6ToBigInt(addr);
+  return v !== null && CF_OFFICIAL_V6.some(r => (v & r.mask) === r.net);
+}
+
+function isDomainIpBadV4(addr) {
+  if (!isCfOfficialV4(addr)) return 'non_cf';
+  if (isBlacklistedIPv4(addr)) return 'blacklist';
+  const v = ipv4ToUint32(addr);
+  if (v !== null && COMPILED_DOM_EXTRA_V4.some(r => ((v & r.mask) >>> 0) === r.net)) return 'special_cf';
+  return '';
+}
+
+function isDomainIpBadV6(addr) {
+  if (!isCfOfficialV6(addr)) return 'non_cf';
+  if (isBlacklistedIPv6(addr)) return 'blacklist';
+  const v = ipv6ToBigInt(addr);
+  if (v !== null && COMPILED_DOM_EXTRA_V6.some(r => (v & r.mask) === r.net)) return 'special_cf';
+  return '';
+}
+
+async function queryDohJson(domain, qtype, timeoutMs) {
+  const url = `https://dns.google/resolve?name=${encodeURIComponent(domain)}&type=${qtype}`;
+  try {
+    const res = await fetch(url, {
+      headers: { Accept: 'application/dns-json', 'User-Agent': 'SubHub-Sync/3.4' },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+async function checkDomainForCf(domain) {
+  const [ra, raaaa] = await Promise.all([
+    queryDohJson(domain, 'A', DOMAIN_FILTER_TIMEOUT_MS),
+    queryDohJson(domain, 'AAAA', DOMAIN_FILTER_TIMEOUT_MS)
+  ]);
+  if (!ra && !raaaa) return { ok: true, reason: 'doh_timeout_keep' };
+  const v4 = [];
+  const v6 = [];
+  for (const ans of ra?.Answer || []) {
+    if (ans?.type === 1 && isIPv4(ans.data)) v4.push(ans.data);
+  }
+  for (const ans of raaaa?.Answer || []) {
+    if (ans?.type === 28 && parseIPv6(ans.data)) v6.push(ans.data.toLowerCase());
+  }
+  if (v4.length === 0 && v6.length === 0) {
+    // 仅在至少一边有明确响应且无 SERVFAIL 时判死，避免 DoH 临时异常误杀
+    const sa = ra?.Status;
+    const s6 = raaaa?.Status;
+    if ((sa === 3 || sa === 0) || (s6 === 3 || s6 === 0)) {
+      return { ok: false, reason: 'dead' };
+    }
+    return { ok: true, reason: 'doh_err_keep' };
+  }
+  for (const ip of v4) {
+    const bad = isDomainIpBadV4(ip);
+    if (bad) return { ok: false, reason: bad };
+  }
+  for (const ip of v6) {
+    const bad = isDomainIpBadV6(ip);
+    if (bad) return { ok: false, reason: bad };
+  }
+  return { ok: true, reason: 'ok' };
+}
+
+async function filterDomainsViaDoh(domains) {
+  const unique = [...new Set(domains.map(d => String(d || '').trim().toLowerCase()).filter(Boolean))];
+  const dropSet = new Set();
+  const stats = { total: unique.length, dead: 0, non_cf: 0, blacklist: 0, special_cf: 0, timeout_kept: 0 };
+  if (!unique.length) return { dropSet, stats };
+
+  let cursor = 0;
+  const workers = Math.min(DOMAIN_FILTER_CONCURRENCY, unique.length);
+  await Promise.all(Array.from({ length: workers }, async () => {
+    while (cursor < unique.length) {
+      const dom = unique[cursor++];
+      const res = await checkDomainForCf(dom);
+      if (!res.ok) {
+        dropSet.add(dom);
+        if (stats[res.reason] !== undefined) stats[res.reason]++;
+      } else if (res.reason === 'doh_timeout_keep' || res.reason === 'doh_err_keep') {
+        stats.timeout_kept++;
+      }
+    }
+  }));
+  return { dropSet, stats };
 }
 
 function parseItemToAddr(raw) {
@@ -2246,7 +2401,36 @@ async function main() {
   if (filteredNewIpCount > 0) {
     console.log(`  🧹 [黑名单过滤] 已剔除新拉取命中黑名单 IP: ${filteredNewIpCount} 条`);
   }
-  const poolText = [...nodeLines, ...dedupedIps].join('\n');
+
+  let finalDedupedIps = dedupedIps;
+  let finalLocalIps = filteredLocalIps;
+  if (DOMAIN_FILTER_ENABLE) {
+    const candidateDomains = [];
+    for (const item of [...dedupedIps, ...filteredLocalIps]) {
+      const addr = parseItemToAddr(item);
+      if (addr && !isIPv4(addr) && !parseIPv6(addr) && /^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(addr)) {
+        candidateDomains.push(addr.toLowerCase());
+      }
+    }
+    if (candidateDomains.length > 0) {
+      const tDom0 = Date.now();
+      const { dropSet, stats } = await filterDomainsViaDoh(candidateDomains);
+      const sec = ((Date.now() - tDom0) / 1000).toFixed(1);
+      if (dropSet.size > 0) {
+        finalDedupedIps = dedupedIps.filter(item => {
+          const addr = parseItemToAddr(item);
+          return !(addr && dropSet.has(addr.toLowerCase()));
+        });
+        finalLocalIps = filteredLocalIps.filter(item => {
+          const addr = parseItemToAddr(item);
+          return !(addr && dropSet.has(addr.toLowerCase()));
+        });
+      }
+      console.log(`  🌐 [域名 DoH 过滤] 检测 ${stats.total} 个域名 (${sec}s) -> 剔除 ${dropSet.size} 个 (失效=${stats.dead}, 非CF=${stats.non_cf}, 黑名单=${stats.blacklist}, 特殊段=${stats.special_cf}${stats.timeout_kept ? `, 超时保留=${stats.timeout_kept}` : ''})`);
+    }
+  }
+
+  const poolText = [...nodeLines, ...finalDedupedIps].join('\n');
   const newPoolHash = sha256(poolText);
   const oldPoolHash = sha256(oldPoolRaw || '');
 
@@ -2257,21 +2441,21 @@ async function main() {
     console.log('==> [KV 跳过] best_ips_pool.txt 内容哈希未变');
   }
 
-  const allAggregatedIps = [...filteredLocalIps, ...dedupedIps];
-  const anyUpstreamChanged = fresh.size > 0 || filteredLocalIps.length > 0;
+  const allAggregatedIps = [...finalLocalIps, ...finalDedupedIps];
+  const anyUpstreamChanged = fresh.size > 0 || finalLocalIps.length > 0;
+  const ext = allAggregatedIps.length > 0 ? extractIPsAndCIDRs(allAggregatedIps) : { ip4: [], ip6: [], domains: [], cidr4Map: {}, cidr48Map: {}, cidr64Map: {} };
+  // 无论上游文本是否变动，均按过滤后结果比对哈希并更新当前优选拆分与现算网段
+  if (allAggregatedIps.length > 0) {
+    writeReleaseAsset('yxip-v4.txt', ext.ip4.join('\n'));
+    writeReleaseAsset('yxip-v6.txt', ext.ip6.join('\n'));
+    writeReleaseAsset('yxip-domain.txt', ext.domains.join('\n'));
+    writeReleaseAsset('cidr4.txt', Object.keys(ext.cidr4Map).join('\n'));
+    writeReleaseAsset('cidr48.txt', Object.keys(ext.cidr48Map).join('\n'));
+    writeReleaseAsset('cidr64.txt', Object.keys(ext.cidr64Map).join('\n'));
+  }
 
   console.log(`==> 2. 更新 CIDR 热库与永续池 (全局黑名单清洗: ${PURGE_EXISTING_POOLS ? '开启' : '关闭'})...`);
   if ((allAggregatedIps.length > 0 && (anyUpstreamChanged || FORCE_UPDATE)) || PURGE_EXISTING_POOLS) {
-    const ext = extractIPsAndCIDRs(allAggregatedIps);
-    // 导出当前优选 IP 拆分与现算网段（纯文本）
-    if (allAggregatedIps.length > 0) {
-      writeReleaseAsset('yxip-v4.txt', ext.ip4.join('\n'));
-      writeReleaseAsset('yxip-v6.txt', ext.ip6.join('\n'));
-      writeReleaseAsset('yxip-domain.txt', ext.domains.join('\n'));
-      writeReleaseAsset('cidr4.txt', Object.keys(ext.cidr4Map).join('\n'));
-      writeReleaseAsset('cidr48.txt', Object.keys(ext.cidr48Map).join('\n'));
-      writeReleaseAsset('cidr64.txt', Object.keys(ext.cidr64Map).join('\n'));
-    }
 
     const [g4, raw6, perm4Raw, perm48Raw] = await Promise.all([
       kvGetJson('hot_cidr4.json', {}),
