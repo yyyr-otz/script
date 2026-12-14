@@ -2165,6 +2165,14 @@ async function main() {
 
   const writeReleaseAsset = (filename, content) => {
     const fp = path.join(OUT_DIR, filename);
+    if (!content || content.length === 0) {
+      try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch {}
+      if (releaseHashes[filename]) {
+        delete releaseHashes[filename];
+        releaseChanged = true;
+      }
+      return false;
+    }
     const h = sha256(content);
     if (FORCE_UPDATE || releaseHashes[filename] !== h) {
       fs.writeFileSync(fp, content, 'utf8');
