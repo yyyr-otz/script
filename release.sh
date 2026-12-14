@@ -939,7 +939,11 @@ run_subhub_sync() {
       echo "📦 首次创建 Release: subhub-data"
       gh release create subhub-data -R "$repo" --target "$ref"         --title "SubHub 数据池"         --notes "自动同步的 SSTP 节点池、优选 IP 与 CIDR 热库/永续池"
     fi
-    gh release upload subhub-data dist/subhub/* -R "$repo" --clobber
+    mapfile -t subhub_assets < <(find dist/subhub -maxdepth 1 -type f -size +0c | sort)
+    if (( ${#subhub_assets[@]} > 0 )); then
+      echo "==> 批量上传 ${#subhub_assets[@]} 个非空资产至 [subhub-data]..."
+      gh_upload_with_retry "subhub-data" "${subhub_assets[@]}"
+    fi
     echo "✅ SubHub Release 资产上传完成"
   fi
 }
