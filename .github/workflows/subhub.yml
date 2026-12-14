@@ -1,4 +1,4 @@
-name: SubHub 同步
+name: 统一构建与 SubHub 同步
 
 on:
   workflow_dispatch:
@@ -9,6 +9,10 @@ on:
         default: "all"
       force_update:
         description: "忽略版本号与哈希，强制全量更新"
+        required: false
+        default: "false"
+      purge_pools:
+        description: "全局黑名单剔除（true: 清洗所有 perm 与 hot 历史池；false: 仅过滤新拉取内容）"
         required: false
         default: "false"
   schedule:
@@ -40,16 +44,9 @@ jobs:
           WEBDAV_AUTH: ${{ secrets.WEBDAV_AUTH }}
           WEBDAV_CONFIG: ${{ secrets.WEBDAV_CONFIG }}
           FORCE_UPDATE: ${{ github.event.inputs.force_update || 'false' }}
+          PURGE_EXISTING_POOLS: ${{ github.event.inputs.purge_pools || 'false' }}
         run: |
           curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github.raw" \
             "https://api.github.com/repos/${GH_REPO}/contents/release.sh?ref=${GH_REF}" -o release.sh
           chmod +x release.sh
           ./release.sh "${{ github.event.inputs.target || 'all' }}"
-      - name: 清理工作流历史
-        if: always()
-        uses: Mattraks/delete-workflow-runs@v2
-        with:
-          token: ${{ secrets.MYPAT || secrets.GITHUB_TOKEN }}
-          repository: ${{ github.repository }}
-          retain_days: 0
-          keep_minimum_runs: 1
