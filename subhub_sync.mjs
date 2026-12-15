@@ -100,6 +100,8 @@ const PROXY_GEOIP_VERIFY = process.env.PROXY_GEOIP_VERIFY !== 'false' && process
 const PROXY_TOR_FILTER = process.env.PROXY_TOR_FILTER !== 'false' && process.env.PROXY_TOR_FILTER !== '0';         // 默认开启：拉取 Tor 出口列表并剔除 Tor Exit 节点
 const PROXY_CF_IPV4_VERIFY = process.env.PROXY_CF_IPV4_VERIFY !== 'false' && process.env.PROXY_CF_IPV4_VERIFY !== '0'; // 默认开启：通过 cloudflare.com/cdn-cgi/trace 校验访问 CF 必须为 IPv4 出口
 const PROXY_CF_LOC_MATCH = process.env.PROXY_CF_LOC_MATCH === 'true' || process.env.PROXY_CF_LOC_MATCH === '1';         // 默认关闭：开启后要求 CF cdn-cgi/trace 的 loc 与 GeoIP 一致
+const PROXY_CONCURRENT_RECHECK = process.env.PROXY_CONCURRENT_RECHECK !== 'false' && process.env.PROXY_CONCURRENT_RECHECK !== '0'; // 默认开启：节点初探成功后立即并发复测，剔除时好时坏的抖动节点
+const PROXY_RECHECK_COUNT = Math.max(1, Math.min(5, Number(process.env.PROXY_RECHECK_COUNT) || 2));
 const PROXY_GEOIP_TIMEOUT_MS = Math.max(2000, Math.min(12000, Number(process.env.PROXY_GEOIP_TIMEOUT_MS) || 4500));
 const PROXY_GEOIP_CONCURRENCY = Math.max(5, Math.min(120, Number(process.env.PROXY_GEOIP_CONCURRENCY) || 40));
 const PROXY_MAX_PER_COUNTRY = Math.max(0, Number(process.env.PROXY_MAX_PER_COUNTRY) || 0);
@@ -2388,14 +2390,36 @@ async function runProxiflyProbe(oldPools = {}) {
         if (entry.samples.length < 3) entry.samples.push(`${cand.proto}://${cand.host}:${cand.port}`);
         continue;
       }
-      const r = cand.proto === 'socks5'
-        ? await probeSocks5Candidate(cand, targetIp, PROXY_PROBE_TIMEOUT_MS)
+      const probeOnce = () => cand.proto === 'socks5'
+        ? probeSocks5Candidate(cand, targetIp, PROXY_PROBE_TIMEOUT_MS)
         : (cand.proto === 'socks4'
-          ? await probeSocks4Candidate(cand, targetIp, PROXY_PROBE_TIMEOUT_MS)
-          : await probeHttpProxyCandidate(cand, targetIp, PROXY_PROBE_TIMEOUT_MS));
+          ? probeSocks4Candidate(cand, targetIp, PROXY_PROBE_TIMEOUT_MS)
+          : probeHttpProxyCandidate(cand, targetIp, PROXY_PROBE_TIMEOUT_MS));
+      const r = await probeOnce();
       if (r.ok && r.node) {
-        statsByProto[cand.proto].alive++;
-        aliveByProto[cand.proto].push(r.node);
+        let finalNode = r.node;
+        let recheckErr = null;
+        if (PROXY_CONCURRENT_RECHECK && PROXY_RECHECK_COUNT > 0) {
+          const rechecks = await Promise.all(
+            Array.from({ length: PROXY_RECHECK_COUNT }, () => probeOnce())
+          );
+          const failed = rechecks.find(x => !x || !x.ok || !x.node);
+          if (failed) {
+            recheckErr = `并发复测失败 (${classifyProxyErr(failed.err)})`;
+          } else {
+            const totalRtt = r.node.rtt + rechecks.reduce((acc, x) => acc + (x.node.rtt || 0), 0);
+            finalNode = { ...r.node, rtt: Math.round(totalRtt / (1 + rechecks.length)) };
+          }
+        }
+        if (recheckErr) {
+          let entry = failReasons.get(recheckErr);
+          if (!entry) { entry = { count: 0, samples: [] }; failReasons.set(recheckErr, entry); }
+          entry.count++;
+          if (entry.samples.length < 3) entry.samples.push(`${cand.proto}://${cand.host}:${cand.port}`);
+        } else {
+          statsByProto[cand.proto].alive++;
+          aliveByProto[cand.proto].push(finalNode);
+        }
       } else {
         const reason = classifyProxyErr(r.err);
         let entry = failReasons.get(reason);
