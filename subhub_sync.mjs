@@ -15,6 +15,7 @@ const FORCE_UPDATE = process.env.FORCE_UPDATE === 'true' || process.env.FORCE_UP
 const PURGE_EXISTING_POOLS = process.env.PURGE_EXISTING_POOLS === 'true' || process.env.PURGE_EXISTING_POOLS === '1';
 
 // ======================== IP / CIDR 黑名单配置（可随时增删） ========================
+const CIDR_BLACKLIST_ENABLE = process.env.CIDR_BLACKLIST_ENABLE !== 'false' && process.env.CIDR_BLACKLIST_ENABLE !== '0'; // 默认开启：按 CIDR_BLACKLIST_V4/V6 清洗新拉取 IP
 const CIDR_BLACKLIST_V4 = [
   '1.1.1.0/24',       // Cloudflare 1.1.1.1 DNS
   '1.0.0.0/24',       // Cloudflare 1.0.0.1 DNS
@@ -47,6 +48,7 @@ const DOMAIN_FILTER_ENABLE = process.env.DOMAIN_FILTER_ENABLE !== 'false' && pro
 const DOMAIN_FILTER_CONCURRENCY = Math.max(10, Math.min(80, Number(process.env.DOMAIN_FILTER_CONCURRENCY) || 40));
 const DOMAIN_FILTER_TIMEOUT_MS = Math.max(1500, Math.min(10000, Number(process.env.DOMAIN_FILTER_TIMEOUT_MS) || 4000));
 // 域名额外排除的 CF 特殊/企业段（除上面 CIDR_BLACKLIST_V4/V6 外）
+const DOMAIN_EXTRA_BLACKLIST_ENABLE = process.env.DOMAIN_EXTRA_BLACKLIST_ENABLE !== 'false' && process.env.DOMAIN_EXTRA_BLACKLIST_ENABLE !== '0';
 const DOMAIN_EXTRA_BLACKLIST_V4 = [
   '141.101.64.0/18',  // CF 老旧非主流段
 ];
@@ -65,6 +67,8 @@ const OUTBOUND_POOL_KV_KEY = 'outbounds_pool.json';
 const DEFAULT_VPNGATE_URL = (process.env.VPNGATE_URL || 'https://www.vpngate.net/api/iphone/').trim();
 const FALLBACK_VPNGATE_URL = 'https://raw.githubusercontent.com/svg8bit/vpngate-pool/refs/heads/main/servers.csv';
 const DEFAULT_SSTP_COUNTRIES = ((process.env.SSTP_COUNTRIES || 'JP,KR,US').split(/[,\s]+/).map(s => s.trim().toUpperCase()).filter(s => /^[A-Z]{2}$/.test(s)));
+const SSTP_ENABLE = process.env.SSTP_ENABLE !== 'false' && process.env.SSTP_ENABLE !== '0';                     // 默认开启：VPNGate SSTP 探测
+const SSTP_PUBLIC_FILTER = process.env.SSTP_PUBLIC_FILTER !== 'false' && process.env.SSTP_PUBLIC_FILTER !== '0'; // 默认开启：剔除 public* 主机名及 219.100.37.* 公共高负载段
 const SSTP_MAX_SESSIONS = Math.max(1, Number(process.env.SSTP_MAX_SESSIONS) || 150);
 const SSTP_PROBE_LIMIT = Math.max(0, Number(process.env.SSTP_PROBE_LIMIT) || 0);
 const SSTP_PROBE_CONCURRENCY = Math.max(0, Number(process.env.SSTP_PROBE_CONCURRENCY) || 0);
@@ -74,6 +78,7 @@ const TURN_IPV4_LIST_URL = (process.env.TURN_IPV4_LIST_URL || 'https://raw.githu
 const TURN_HOST_LIST_URL = (process.env.TURN_HOST_LIST_URL || 'https://raw.githubusercontent.com/pradt2/always-online-stun/master/valid_hosts_tcp.txt').trim();
 const TURN_PROBE_TIMEOUT_MS = Math.max(1500, Math.min(12000, Number(process.env.TURN_PROBE_TIMEOUT_MS) || 4000));
 const TURN_ENABLE = process.env.TURN_ENABLE !== 'false' && process.env.TURN_ENABLE !== '0';
+const TURN_UDP_ONLY_FILTER = process.env.TURN_UDP_ONLY_FILTER !== 'false' && process.env.TURN_UDP_ONLY_FILTER !== '0'; // 默认开启：跳过仅 UDP 的 TURN 节点
 const PROXY_ENABLE = process.env.PROXY_ENABLE !== 'false' && process.env.PROXY_ENABLE !== '0';
 // Proxifly 默认拉取与探测地区列表（可直接增删二字国家码，UK 会自动映射为 GB）
 const DEFAULT_PROXY_COUNTRIES = [
@@ -89,7 +94,12 @@ const PROXY_COUNTRIES = (
 ).map(s => s.trim().toUpperCase()).map(s => s === 'UK' ? 'GB' : s).filter(s => /^[A-Z]{2}$/.test(s));
 const PROXY_PROBE_TIMEOUT_MS = Math.max(1500, Math.min(10000, Number(process.env.PROXY_PROBE_TIMEOUT_MS) || 3500));
 const PROXY_PROBE_CONCURRENCY = Math.max(20, Math.min(400, Number(process.env.PROXY_PROBE_CONCURRENCY) || 180));
-const PROXY_GEOIP_VERIFY = process.env.PROXY_GEOIP_VERIFY !== 'false' && process.env.PROXY_GEOIP_VERIFY !== '0';
+// Proxifly 节点校验与剔除开关（均支持环境变量覆盖，方便按需调整）
+const PROXY_SOCKS4_FILTER = process.env.PROXY_SOCKS4_FILTER !== 'false' && process.env.PROXY_SOCKS4_FILTER !== '0'; // 默认开启：过滤 socks4/socks4a 代理
+const PROXY_GEOIP_VERIFY = process.env.PROXY_GEOIP_VERIFY !== 'false' && process.env.PROXY_GEOIP_VERIFY !== '0';   // 通过 api.ip.sb 校验真实出口国家
+const PROXY_TOR_FILTER = process.env.PROXY_TOR_FILTER !== 'false' && process.env.PROXY_TOR_FILTER !== '0';         // 默认开启：拉取 Tor 出口列表并剔除 Tor Exit 节点
+const PROXY_CF_IPV4_VERIFY = process.env.PROXY_CF_IPV4_VERIFY !== 'false' && process.env.PROXY_CF_IPV4_VERIFY !== '0'; // 默认开启：通过 cloudflare.com/cdn-cgi/trace 校验访问 CF 必须为 IPv4 出口
+const PROXY_CF_LOC_MATCH = process.env.PROXY_CF_LOC_MATCH === 'true' || process.env.PROXY_CF_LOC_MATCH === '1';         // 默认关闭：开启后要求 CF cdn-cgi/trace 的 loc 与 GeoIP 一致
 const PROXY_GEOIP_TIMEOUT_MS = Math.max(2000, Math.min(12000, Number(process.env.PROXY_GEOIP_TIMEOUT_MS) || 4500));
 const PROXY_GEOIP_CONCURRENCY = Math.max(5, Math.min(120, Number(process.env.PROXY_GEOIP_CONCURRENCY) || 40));
 const PROXY_MAX_PER_COUNTRY = Math.max(0, Number(process.env.PROXY_MAX_PER_COUNTRY) || 0);
@@ -307,12 +317,14 @@ const COMPILED_BLACKLIST_V6 = CIDR_BLACKLIST_V6.map(cidr => {
 }).filter(Boolean);
 
 function isBlacklistedIPv4(addr) {
+  if (!CIDR_BLACKLIST_ENABLE) return false;
   const v = ipv4ToUint32(addr);
   if (v === null) return false;
   return COMPILED_BLACKLIST_V4.some(r => ((v & r.mask) >>> 0) === r.net);
 }
 
 function isBlacklistedIPv6(addr) {
+  if (!CIDR_BLACKLIST_ENABLE) return false;
   const v = ipv6ToBigInt(addr);
   if (v === null) return false;
   return COMPILED_BLACKLIST_V6.some(r => (v & r.mask) === r.net);
@@ -414,7 +426,7 @@ function isDomainIpBadV4(addr) {
   if (!isCfOfficialV4(addr)) return 'non_cf';
   if (isBlacklistedIPv4(addr)) return 'blacklist';
   const v = ipv4ToUint32(addr);
-  if (v !== null && COMPILED_DOM_EXTRA_V4.some(r => ((v & r.mask) >>> 0) === r.net)) return 'special_cf';
+  if (DOMAIN_EXTRA_BLACKLIST_ENABLE && v !== null && COMPILED_DOM_EXTRA_V4.some(r => ((v & r.mask) >>> 0) === r.net)) return 'special_cf';
   return '';
 }
 
@@ -422,7 +434,7 @@ function isDomainIpBadV6(addr) {
   if (!isCfOfficialV6(addr)) return 'non_cf';
   if (isBlacklistedIPv6(addr)) return 'blacklist';
   const v = ipv6ToBigInt(addr);
-  if (v !== null && COMPILED_DOM_EXTRA_V6.some(r => (v & r.mask) === r.net)) return 'special_cf';
+  if (DOMAIN_EXTRA_BLACKLIST_ENABLE && v !== null && COMPILED_DOM_EXTRA_V6.some(r => (v & r.mask) === r.net)) return 'special_cf';
   return '';
 }
 
@@ -759,7 +771,7 @@ function parseVpngateCandidates(csvText, allowedCountries, maxSessions) {
     const ip = (cols[1] || '').trim();
     const cc = (cols[6] || '').trim().toUpperCase();
     if (!ip || !isPublicIPv4(ip)) { stats.badIp++; continue; }
-    if (hostName.toLowerCase().startsWith('public') || ip.startsWith('219.100.37.')) { stats.publicSkip++; continue; }
+    if (SSTP_PUBLIC_FILTER && (hostName.toLowerCase().startsWith('public') || ip.startsWith('219.100.37.'))) { stats.publicSkip++; continue; }
     if (!allowedSet.has(cc)) { stats.wrongCountry++; continue; }
     const sessions = parseInt(cols[7], 10);
     if (Number.isFinite(sessions) && sessions > maxSessions) { stats.overSessions++; continue; }
@@ -819,7 +831,7 @@ function parseVpngateHtmlCandidates(htmlText, allowedCountries, maxSessions) {
 
     const hostName = sstpHostMatch[1].replace(/\.opengw\.net$/i, '');
     const port = sstpHostMatch[2] ? parseInt(sstpHostMatch[2], 10) : 443;
-    if (hostName.toLowerCase().startsWith('public') || ip.startsWith('219.100.37.')) { stats.publicSkip++; continue; }
+    if (SSTP_PUBLIC_FILTER && (hostName.toLowerCase().startsWith('public') || ip.startsWith('219.100.37.'))) { stats.publicSkip++; continue; }
     if (!cc || !allowedSet.has(cc)) { stats.wrongCountry++; continue; }
 
     const sessMatch = plain.match(/(\d+)\s*(?:sessions?|会话|セッション)/i);
@@ -1332,7 +1344,7 @@ function parseTurnResultsLine(raw) {
   const hostPort = parts[0] || '';
   const mode = (parts[1] || '').toUpperCase();
   if (!hostPort || hostPort.startsWith('[')) return null;
-  if (mode === 'UDP') return null; // 仅探测支持 TCP/ALL 的 TURN 节点
+  if (TURN_UDP_ONLY_FILTER && mode === 'UDP') return null; // 仅探测支持 TCP/ALL 的 TURN 节点
   const col = hostPort.lastIndexOf(':');
   const host = col !== -1 ? hostPort.slice(0, col).trim() : hostPort.trim();
   const port = col !== -1 ? (parseInt(hostPort.slice(col + 1), 10) || 3478) : 3478;
@@ -1689,7 +1701,7 @@ function parseProxiflyUrlLine(raw, cc) {
   let u;
   try { u = new URL(s); } catch { return null; }
   const proto = u.protocol.replace(':', '').toLowerCase();
-  if (proto === 'socks4' || proto === 'socks4a') return null; // 过滤掉 socks4
+  if (PROXY_SOCKS4_FILTER && (proto === 'socks4' || proto === 'socks4a')) return null; // 过滤掉 socks4
   if (proto !== 'http' && proto !== 'https' && proto !== 'socks5') return null;
   const host = u.hostname.replace(/^\[|\]$/g, '').trim();
   if (!host || !isPublicIPv4(host)) return null;
@@ -1735,7 +1747,7 @@ async function fetchProxiflyCandidates(oldPools = {}) {
       const s = line.trim();
       if (!s || s.startsWith('#')) continue;
       rawTotal++;
-      if (/^socks4a?:\/\//i.test(s)) { socks4Filtered++; continue; }
+      if (PROXY_SOCKS4_FILTER && /^socks4a?:\/\//i.test(s)) { socks4Filtered++; continue; }
       const parsed = parseProxiflyUrlLine(s, cc);
       if (parsed) addItem(parsed);
     }
@@ -2037,7 +2049,102 @@ async function openTunnelForGeoip(cand, proto, targetHost, targetPort, timeoutMs
   }
 }
 
-async function verifyProxyViaIpSb(cand, proto, timeoutMs) {
+async function fetchTorExitSet() {
+  const urls = [
+    'https://check.torproject.org/torbulkexitlist',
+    'https://www.dan.me.uk/torlist/?exit'
+  ];
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'SubHub-Sync/3.4' },
+        signal: AbortSignal.timeout(10000)
+      });
+      if (!res.ok) continue;
+      const text = await res.text();
+      const set = new Set();
+      for (const line of text.split(/\r?\n/)) {
+        const ip = line.trim();
+        if (ip && !ip.startsWith('#') && isPublicIPv4(ip)) set.add(ip);
+      }
+      if (set.size > 0) {
+        console.log(`  🛡️ [Tor 列表] 已加载 ${set.size} 个 Tor 出口 IP`);
+        return set;
+      }
+    } catch {}
+  }
+  console.warn('  ⚠️ [Tor 列表] 拉取失败，跳过 Tor 出口过滤');
+  return new Set();
+}
+
+async function verifyProxyViaCfTrace(cand, proto, timeoutMs, torExitSet = null) {
+  let tunnel = null;
+  let tlsSock = null;
+  try {
+    tunnel = await openTunnelForGeoip(cand, proto, 'www.cloudflare.com', 443, timeoutMs);
+    tlsSock = await new Promise((resolve, reject) => {
+      const s = tls.connect({ socket: tunnel, servername: 'www.cloudflare.com', rejectUnauthorized: true });
+      const t = setTimeout(() => { try { s.destroy(); } catch {} reject(new Error('cf_tls_timeout')); }, timeoutMs);
+      s.once('secureConnect', () => { clearTimeout(t); resolve(s); });
+      s.once('error', err => { clearTimeout(t); reject(err); });
+    });
+    tlsSock.write('GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nUser-Agent: curl/8.5.0\r\nConnection: close\r\n\r\n');
+    const raw = await new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+      const t = setTimeout(() => reject(new Error('cf_http_timeout')), timeoutMs);
+      const cleanup = () => {
+        clearTimeout(t);
+        tlsSock.off('data', onData);
+        tlsSock.off('error', onErr);
+        tlsSock.off('end', onEnd);
+      };
+      const onData = c => {
+        chunks.push(c);
+        total += c.length;
+        if (total > 32768) { cleanup(); resolve(Buffer.concat(chunks)); }
+      };
+      const onErr = err => { cleanup(); reject(err); };
+      const onEnd = () => { cleanup(); resolve(Buffer.concat(chunks)); };
+      tlsSock.on('data', onData);
+      tlsSock.once('error', onErr);
+      tlsSock.once('end', onEnd);
+    });
+    try { tlsSock.destroy(); } catch {}
+    try { tunnel.destroy(); } catch {}
+
+    const sep = raw.indexOf('\r\n\r\n');
+    if (sep === -1) return { ok: false, err: 'cf_bad_http' };
+    const headStr = raw.subarray(0, sep).toString('utf8');
+    const statusMatch = (headStr.split('\r\n')[0] || '').match(/^HTTP\/1\.[01]\s+(\d{3})/i);
+    if (!statusMatch || statusMatch[1] !== '200') {
+      return { ok: false, err: `cf_http_${statusMatch ? statusMatch[1] : 'bad'}` };
+    }
+    let bodyBuf = raw.subarray(sep + 4);
+    if (/transfer-encoding:\s*chunked/i.test(headStr)) {
+      bodyBuf = decodeChunkedBody(bodyBuf);
+    }
+    const body = bodyBuf.toString('utf8');
+    const cfIp = (body.match(/^ip=([^\r\n]+)$/m)?.[1] || '').trim();
+    const cfLoc = normalizeCountryCode((body.match(/^loc=([^\r\n]+)$/m)?.[1] || '').trim());
+    if (PROXY_TOR_FILTER && torExitSet?.has(cfIp)) {
+      return { ok: false, err: 'tor_exit' };
+    }
+    if (PROXY_CF_IPV4_VERIFY && !isPublicIPv4(cfIp)) {
+      return { ok: false, err: 'cf_not_ipv4' };
+    }
+    if (PROXY_CF_LOC_MATCH && cand.cc && cfLoc && cfLoc !== cand.cc) {
+      return { ok: false, err: `cf_loc_mismatch_${cfLoc}` };
+    }
+    return { ok: true, cfIp, cfLoc };
+  } catch (e) {
+    try { tlsSock?.destroy(); } catch {}
+    try { tunnel?.destroy(); } catch {}
+    return { ok: false, err: e?.code || e?.message || 'cf_error' };
+  }
+}
+
+async function verifyProxyViaIpSb(cand, proto, timeoutMs, torExitSet = null) {
   const t0 = Date.now();
   let tunnel = null;
   let tlsSock = null;
@@ -2089,6 +2196,10 @@ async function verifyProxyViaIpSb(cand, proto, timeoutMs) {
     if (!json || typeof json !== 'object' || (!json.ip && !json.country_code)) {
       return { ok: false, err: 'geoip_invalid_json' };
     }
+    const exitIp = String(json.ip || '').trim();
+    if (PROXY_TOR_FILTER && exitIp && torExitSet?.has(exitIp)) {
+      return { ok: false, err: 'tor_exit' };
+    }
     const cc = normalizeCountryCode(json.country_code) || normalizeCountryCode(cand.cc) || cand.cc;
     const verifiedNode = {
       ...cand,
@@ -2104,7 +2215,10 @@ async function verifyProxyViaIpSb(cand, proto, timeoutMs) {
 }
 
 async function runProxiflyProbe(oldPools = {}) {
-  const { list, rawTotal, socks4Filtered, reprobed } = await fetchProxiflyCandidates(oldPools);
+  const [{ list, rawTotal, socks4Filtered, reprobed }, torExitSet] = await Promise.all([
+    fetchProxiflyCandidates(oldPools),
+    PROXY_TOR_FILTER ? fetchTorExitSet() : Promise.resolve(new Set())
+  ]);
   const aliveByProto = { http: [], https: [], socks5: [] };
   const statsByProto = {
     http: { probed: 0, alive: 0, kept: 0 },
@@ -2132,6 +2246,14 @@ async function runProxiflyProbe(oldPools = {}) {
     while (cursor < list.length) {
       const cand = list[cursor++];
       statsByProto[cand.proto].probed++;
+      if (PROXY_TOR_FILTER && torExitSet.has(cand.host)) {
+        const reason = 'Tor出口剔除';
+        let entry = failReasons.get(reason);
+        if (!entry) { entry = { count: 0, samples: [] }; failReasons.set(reason, entry); }
+        entry.count++;
+        if (entry.samples.length < 3) entry.samples.push(`${cand.proto}://${cand.host}:${cand.port}`);
+        continue;
+      }
       const r = cand.proto === 'socks5'
         ? await probeSocks5Candidate(cand, targetIp, PROXY_PROBE_TIMEOUT_MS)
         : await probeHttpProxyCandidate(cand, targetIp, PROXY_PROBE_TIMEOUT_MS);
@@ -2148,7 +2270,7 @@ async function runProxiflyProbe(oldPools = {}) {
     }
   }));
 
-  if (PROXY_GEOIP_VERIFY) {
+  if (PROXY_GEOIP_VERIFY || PROXY_CF_IPV4_VERIFY || PROXY_CF_LOC_MATCH) {
     const stage1Items = [];
     for (const proto of ['http', 'https', 'socks5']) {
       for (const n of aliveByProto[proto]) {
@@ -2162,16 +2284,39 @@ async function runProxiflyProbe(oldPools = {}) {
       await Promise.all(Array.from({ length: gWorkers }, async () => {
         while (gCursor < stage1Items.length) {
           const item = stage1Items[gCursor++];
-          const vr = await verifyProxyViaIpSb(item.node, item.proto, PROXY_GEOIP_TIMEOUT_MS);
-          if (vr.ok && vr.node) {
-            aliveByProto[item.proto].push(vr.node);
-          } else {
-            const reason = `GeoIP失败 (${String(vr.err || 'unknown').slice(0, 24)})`;
-            let entry = failReasons.get(reason);
-            if (!entry) { entry = { count: 0, samples: [] }; failReasons.set(reason, entry); }
-            entry.count++;
-            if (entry.samples.length < 3) entry.samples.push(`${item.proto}://${item.node.host}:${item.node.port}`);
+          let nextNode = item.node;
+          if (PROXY_GEOIP_VERIFY) {
+            const vr = await verifyProxyViaIpSb(nextNode, item.proto, PROXY_GEOIP_TIMEOUT_MS, torExitSet);
+            if (!vr.ok || !vr.node) {
+              const reason = vr.err === 'tor_exit'
+                ? 'Tor出口剔除'
+                : `GeoIP失败 (${String(vr.err || 'unknown').slice(0, 24)})`;
+              let entry = failReasons.get(reason);
+              if (!entry) { entry = { count: 0, samples: [] }; failReasons.set(reason, entry); }
+              entry.count++;
+              if (entry.samples.length < 3) entry.samples.push(`${item.proto}://${item.node.host}:${item.node.port}`);
+              continue;
+            }
+            nextNode = vr.node;
           }
+          if (PROXY_CF_IPV4_VERIFY || PROXY_CF_LOC_MATCH) {
+            const cfRes = await verifyProxyViaCfTrace(nextNode, item.proto, PROXY_GEOIP_TIMEOUT_MS, torExitSet);
+            if (!cfRes.ok) {
+              const reason = cfRes.err === 'tor_exit'
+                ? 'Tor出口剔除'
+                : (cfRes.err === 'cf_not_ipv4'
+                  ? 'CF出口非IPv4'
+                  : (String(cfRes.err || '').startsWith('cf_loc_mismatch_')
+                    ? 'CF地区不一致'
+                    : `CF校验失败 (${String(cfRes.err || 'unknown').slice(0, 24)})`));
+              let entry = failReasons.get(reason);
+              if (!entry) { entry = { count: 0, samples: [] }; failReasons.set(reason, entry); }
+              entry.count++;
+              if (entry.samples.length < 3) entry.samples.push(`${item.proto}://${item.node.host}:${item.node.port}`);
+              continue;
+            }
+          }
+          aliveByProto[item.proto].push(nextNode);
         }
       }));
     }
@@ -2563,16 +2708,20 @@ async function main() {
   const oldPool = await kvGetJson(OUTBOUND_POOL_KV_KEY, {});
   const oldAliveList = Array.isArray(oldPool?.pools?.sstp) ? oldPool.pools.sstp : [];
   const oldTurnList = Array.isArray(oldPool?.pools?.turn) ? oldPool.pools.turn : [];
+  let nextSstpList = oldAliveList;
+  let nextSstpSource = oldPool?.source || 'vpngate';
+  let poolDirty = false;
+
+  if (!SSTP_ENABLE) {
+    console.log(`  ⏭️ [SSTP 已禁用] SSTP_ENABLE=false，沿用历史 ${oldAliveList.length} 个节点`);
+  } else {
   const [{ csvText, sourceName }, htmlText] = await Promise.all([fetchSstpCsv(), fetchVpngateHtml()]);
   const csvHash = csvText ? sha256(csvText).slice(0, 12) : '';
   const prevCsvHash = srcMeta.__sstp_csv__?.h || '';
   const csvChanged = Boolean(csvHash && csvHash !== prevCsvHash);
   const sstpAgeMs = nowMs - (Number(oldPool?.updated) || 0);
   const sstpMinIntervalMs = (Number(process.env.SSTP_MIN_INTERVAL_HOURS) || 3) * 3600 * 1000;
-
-  let nextSstpList = oldAliveList;
-  let nextSstpSource = oldPool?.source || sourceName;
-  let poolDirty = false;
+  nextSstpSource = oldPool?.source || sourceName;
 
   if (!FORCE_UPDATE && oldAliveList.length > 0 && !csvChanged && sstpAgeMs < sstpMinIntervalMs) {
     const minsAgo = Math.round(sstpAgeMs / 60000);
@@ -2607,6 +2756,7 @@ async function main() {
     } else {
       console.warn('  ⚠️ 本轮 SSTP 探测存活为 0，保留 KV 历史节点池');
     }
+  }
   }
 
   let nextTurnList = oldTurnList;
