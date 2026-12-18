@@ -111,6 +111,13 @@ const PROXY_GOOGLE_GEO_TARGETS = (
 ).map(s => s.trim()).filter(Boolean);
 const PROXY_GOOGLE_LOC_MATCH = process.env.PROXY_GOOGLE_LOC_MATCH === 'true' || process.env.PROXY_GOOGLE_LOC_MATCH === '1'; // 默认关闭：开启后要求 Google 识别的 GL 与节点国家完全一致
 const GOOGLE_RESTRICTED_COUNTRIES = new Set(['CN', 'HK', 'MO', 'RU', 'BY', 'KP', 'IR', 'SY', 'CU']);
+const PROXY_GEMINI_VERIFY = process.env.PROXY_GEMINI_VERIFY !== 'false' && process.env.PROXY_GEMINI_VERIFY !== '0'; // 默认开启：按目标规则实测 https://gemini.google.com/app 连通与可用性
+const DEFAULT_PROXY_GEMINI_TARGETS = ['https:US']; // 支持 proto:CC、*:CC、proto:*、* 通配符（环境变量 PROXY_GEMINI_TARGETS 逗号分隔覆盖）
+const PROXY_GEMINI_TARGETS = (
+  process.env.PROXY_GEMINI_TARGETS !== undefined
+    ? process.env.PROXY_GEMINI_TARGETS.split(/[,;\s]+/)
+    : DEFAULT_PROXY_GEMINI_TARGETS
+).map(s => s.trim()).filter(Boolean);
 const PROXY_GEOIP_TIMEOUT_MS = Math.max(2000, Math.min(12000, Number(process.env.PROXY_GEOIP_TIMEOUT_MS) || 4500));
 const PROXY_GEOIP_CONCURRENCY = Math.max(5, Math.min(120, Number(process.env.PROXY_GEOIP_CONCURRENCY) || 40));
 const PROXY_MAX_PER_COUNTRY = Math.max(0, Number(process.env.PROXY_MAX_PER_COUNTRY) || 0);
@@ -2288,11 +2295,11 @@ async function verifyProxyViaCfTrace(cand, proto, timeoutMs, torExitSet = null) 
   }
 }
 
-function matchesGoogleGeoTarget(proto, cc) {
-  if (!PROXY_GOOGLE_GEO_VERIFY || !PROXY_GOOGLE_GEO_TARGETS.length) return false;
+function matchesProtoCountryTargets(targets, proto, cc) {
+  if (!Array.isArray(targets) || !targets.length) return false;
   const p = String(proto || '').trim().toLowerCase();
   const c = normalizeCountryCode(cc);
-  for (const rawRule of PROXY_GOOGLE_GEO_TARGETS) {
+  for (const rawRule of targets) {
     const rule = String(rawRule || '').trim();
     if (!rule) continue;
     if (rule === '*' || /^all$/i.test(rule)) return true;
@@ -2305,6 +2312,102 @@ function matchesGoogleGeoTarget(proto, cc) {
     if (pMatch && cMatch) return true;
   }
   return false;
+}
+
+function matchesGoogleGeoTarget(proto, cc) {
+  return PROXY_GOOGLE_GEO_VERIFY && matchesProtoCountryTargets(PROXY_GOOGLE_GEO_TARGETS, proto, cc);
+}
+
+function matchesGeminiTarget(proto, cc) {
+  return PROXY_GEMINI_VERIFY && matchesProtoCountryTargets(PROXY_GEMINI_TARGETS, proto, cc);
+}
+
+async function verifyProxyViaGemini(cand, proto, timeoutMs) {
+  let tunnel = null;
+  let tlsSock = null;
+  try {
+    tunnel = await openTunnelForGeoip(cand, proto, 'gemini.google.com', 443, timeoutMs);
+    tlsSock = await new Promise((resolve, reject) => {
+      const s = tls.connect({ socket: tunnel, servername: 'gemini.google.com', rejectUnauthorized: true });
+      const t = setTimeout(() => { try { s.destroy(); } catch {} reject(new Error('gemini_tls_timeout')); }, timeoutMs);
+      s.once('secureConnect', () => { clearTimeout(t); resolve(s); });
+      s.once('error', err => { clearTimeout(t); reject(err); });
+    });
+    tlsSock.write(
+      'GET /app HTTP/1.1\r\n' +
+      'Host: gemini.google.com\r\n' +
+      'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n' +
+      'Accept-Language: en-US,en;q=0.9\r\n' +
+      'Accept-Encoding: identity\r\n' +
+      'Connection: close\r\n\r\n'
+    );
+    const result = await new Promise((resolve, reject) => {
+      let textBuf = '';
+      let headerParsed = false;
+      let statusCode = 0;
+      let total = 0;
+      const t = setTimeout(() => reject(new Error('gemini_http_timeout')), timeoutMs);
+      const cleanup = () => {
+        clearTimeout(t);
+        tlsSock.off('data', onData);
+        tlsSock.off('error', onErr);
+        tlsSock.off('end', onEnd);
+      };
+      const onData = c => {
+        total += c.length;
+        textBuf += c.toString('utf8');
+        if (!headerParsed) {
+          const sep = textBuf.indexOf('\r\n\r\n');
+          if (sep !== -1) {
+            headerParsed = true;
+            const headStr = textBuf.slice(0, sep);
+            const mStatus = (headStr.split('\r\n')[0] || '').match(/^HTTP\/1\.[01]\s+(\d{3})/i);
+            statusCode = mStatus ? Number(mStatus[1]) : 0;
+            const loc = (headStr.match(/^location:\s*([^\r\n]+)/im)?.[1] || '').trim();
+            if (statusCode === 429 || statusCode === 403 || (statusCode >= 300 && statusCode < 400 && /\/sorry|unsupported|faq/i.test(loc))) {
+              cleanup();
+              resolve({ blocked: true, statusCode });
+              return;
+            }
+            if (statusCode !== 200) {
+              cleanup();
+              resolve({ badStatus: statusCode });
+              return;
+            }
+            textBuf = textBuf.slice(sep + 4);
+          }
+        }
+        if (headerParsed) {
+          if (/isn't available in your|not available in your country|\/sorry\//i.test(textBuf)) {
+            cleanup();
+            resolve({ regionBlocked: true });
+            return;
+          }
+          if (textBuf.length >= 16384 || total >= 24576) {
+            cleanup();
+            resolve({ ok: textBuf.length > 0 });
+          }
+        }
+      };
+      const onErr = err => { cleanup(); reject(err); };
+      const onEnd = () => { cleanup(); resolve({ ok: headerParsed && statusCode === 200 && textBuf.length > 0 }); };
+      tlsSock.on('data', onData);
+      tlsSock.once('error', onErr);
+      tlsSock.once('end', onEnd);
+    });
+    try { tlsSock.destroy(); } catch {}
+    try { tunnel.destroy(); } catch {}
+
+    if (result.blocked) return { ok: false, err: `gemini_blocked_${result.statusCode}` };
+    if (result.regionBlocked) return { ok: false, err: 'gemini_region_blocked' };
+    if (result.badStatus) return { ok: false, err: `gemini_http_${result.badStatus}` };
+    if (!result.ok) return { ok: false, err: 'gemini_empty' };
+    return { ok: true };
+  } catch (e) {
+    try { tlsSock?.destroy(); } catch {}
+    try { tunnel?.destroy(); } catch {}
+    return { ok: false, err: e?.code || e?.message || 'gemini_error' };
+  }
 }
 
 async function verifyProxyViaGoogleGeo(cand, proto, timeoutMs) {
@@ -2555,7 +2658,7 @@ async function runProxiflyProbe(oldPools = {}) {
     }
   }));
 
-  if (PROXY_GEOIP_VERIFY || PROXY_CF_IPV4_VERIFY || PROXY_CF_LOC_MATCH || (PROXY_GOOGLE_GEO_VERIFY && PROXY_GOOGLE_GEO_TARGETS.length > 0)) {
+  if (PROXY_GEOIP_VERIFY || PROXY_CF_IPV4_VERIFY || PROXY_CF_LOC_MATCH || (PROXY_GOOGLE_GEO_VERIFY && PROXY_GOOGLE_GEO_TARGETS.length > 0) || (PROXY_GEMINI_VERIFY && PROXY_GEMINI_TARGETS.length > 0)) {
     const stage1Items = [];
     for (const proto of ['http', 'https', 'socks5', 'socks4']) {
       for (const n of aliveByProto[proto]) {
@@ -2610,6 +2713,22 @@ async function runProxiflyProbe(oldPools = {}) {
                 : (errStr.startsWith('google_loc_mismatch_')
                   ? `Google地区不一致 (${errStr.slice('google_loc_mismatch_'.length)})`
                   : `Google校验失败 (${errStr.slice(0, 24)})`);
+              let entry = failReasons.get(reason);
+              if (!entry) { entry = { count: 0, samples: [] }; failReasons.set(reason, entry); }
+              entry.count++;
+              if (entry.samples.length < 3) entry.samples.push(`${item.proto}://${item.node.host}:${item.node.port}`);
+              continue;
+            }
+          }
+          if (matchesGeminiTarget(item.proto, nextNode.cc)) {
+            const gemRes = await verifyProxyViaGemini(nextNode, item.proto, Math.max(PROXY_GEOIP_TIMEOUT_MS, 6000));
+            if (!gemRes.ok) {
+              const errStr = String(gemRes.err || 'unknown');
+              const reason = errStr === 'gemini_region_blocked'
+                ? 'Gemini地区不可用'
+                : (errStr.startsWith('gemini_blocked_')
+                  ? `Gemini风控拦截 (${errStr.slice('gemini_blocked_'.length)})`
+                  : `Gemini不可达 (${errStr.slice(0, 24)})`);
               let entry = failReasons.get(reason);
               if (!entry) { entry = { count: 0, samples: [] }; failReasons.set(reason, entry); }
               entry.count++;
