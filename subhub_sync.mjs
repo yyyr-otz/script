@@ -102,6 +102,15 @@ const PROXY_CF_IPV4_VERIFY = process.env.PROXY_CF_IPV4_VERIFY !== 'false' && pro
 const PROXY_CF_LOC_MATCH = process.env.PROXY_CF_LOC_MATCH === 'true' || process.env.PROXY_CF_LOC_MATCH === '1';         // 默认关闭：开启后要求 CF cdn-cgi/trace 的 loc 与 GeoIP 一致
 const PROXY_CONCURRENT_RECHECK = process.env.PROXY_CONCURRENT_RECHECK !== 'false' && process.env.PROXY_CONCURRENT_RECHECK !== '0'; // 默认开启：节点初探成功后立即并发复测，剔除时好时坏的抖动节点
 const PROXY_RECHECK_COUNT = Math.max(1, Math.min(5, Number(process.env.PROXY_RECHECK_COUNT) || 2));
+const PROXY_GOOGLE_GEO_VERIFY = process.env.PROXY_GOOGLE_GEO_VERIFY !== 'false' && process.env.PROXY_GOOGLE_GEO_VERIFY !== '0'; // 默认开启：按目标规则通过 YouTube 提取 Google 识别地区 GL，剔除送中/送港/受限区节点
+const DEFAULT_PROXY_GOOGLE_GEO_TARGETS = ['https:US']; // 支持 proto:CC、*:CC、proto:*、* 通配符（环境变量 PROXY_GOOGLE_GEO_TARGETS 逗号分隔覆盖）
+const PROXY_GOOGLE_GEO_TARGETS = (
+  process.env.PROXY_GOOGLE_GEO_TARGETS !== undefined
+    ? process.env.PROXY_GOOGLE_GEO_TARGETS.split(/[,;\s]+/)
+    : DEFAULT_PROXY_GOOGLE_GEO_TARGETS
+).map(s => s.trim()).filter(Boolean);
+const PROXY_GOOGLE_LOC_MATCH = process.env.PROXY_GOOGLE_LOC_MATCH === 'true' || process.env.PROXY_GOOGLE_LOC_MATCH === '1'; // 默认关闭：开启后要求 Google 识别的 GL 与节点国家完全一致
+const GOOGLE_RESTRICTED_COUNTRIES = new Set(['CN', 'HK', 'MO', 'RU', 'BY', 'KP', 'IR', 'SY', 'CU']);
 const PROXY_GEOIP_TIMEOUT_MS = Math.max(2000, Math.min(12000, Number(process.env.PROXY_GEOIP_TIMEOUT_MS) || 4500));
 const PROXY_GEOIP_CONCURRENCY = Math.max(5, Math.min(120, Number(process.env.PROXY_GEOIP_CONCURRENCY) || 40));
 const PROXY_MAX_PER_COUNTRY = Math.max(0, Number(process.env.PROXY_MAX_PER_COUNTRY) || 0);
@@ -2279,6 +2288,122 @@ async function verifyProxyViaCfTrace(cand, proto, timeoutMs, torExitSet = null) 
   }
 }
 
+function matchesGoogleGeoTarget(proto, cc) {
+  if (!PROXY_GOOGLE_GEO_VERIFY || !PROXY_GOOGLE_GEO_TARGETS.length) return false;
+  const p = String(proto || '').trim().toLowerCase();
+  const c = normalizeCountryCode(cc);
+  for (const rawRule of PROXY_GOOGLE_GEO_TARGETS) {
+    const rule = String(rawRule || '').trim();
+    if (!rule) continue;
+    if (rule === '*' || /^all$/i.test(rule)) return true;
+    const colon = rule.indexOf(':');
+    if (colon === -1) continue;
+    const pRule = rule.slice(0, colon).trim().toLowerCase();
+    const cRuleRaw = rule.slice(colon + 1).trim();
+    const pMatch = pRule === '*' || pRule === 'all' || pRule === p;
+    const cMatch = cRuleRaw === '*' || /^all$/i.test(cRuleRaw) || (c && normalizeCountryCode(cRuleRaw) === c);
+    if (pMatch && cMatch) return true;
+  }
+  return false;
+}
+
+async function verifyProxyViaGoogleGeo(cand, proto, timeoutMs) {
+  let tunnel = null;
+  let tlsSock = null;
+  try {
+    tunnel = await openTunnelForGeoip(cand, proto, 'www.youtube.com', 443, timeoutMs);
+    tlsSock = await new Promise((resolve, reject) => {
+      const s = tls.connect({ socket: tunnel, servername: 'www.youtube.com', rejectUnauthorized: true });
+      const t = setTimeout(() => { try { s.destroy(); } catch {} reject(new Error('google_tls_timeout')); }, timeoutMs);
+      s.once('secureConnect', () => { clearTimeout(t); resolve(s); });
+      s.once('error', err => { clearTimeout(t); reject(err); });
+    });
+    tlsSock.write(
+      'GET /premium HTTP/1.1\r\n' +
+      'Host: www.youtube.com\r\n' +
+      'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n' +
+      'Accept-Language: en-US,en;q=0.9\r\n' +
+      'Accept-Encoding: identity\r\n' +
+      'Connection: close\r\n\r\n'
+    );
+    const result = await new Promise((resolve, reject) => {
+      let textBuf = '';
+      let headerParsed = false;
+      let statusCode = 0;
+      let total = 0;
+      const t = setTimeout(() => reject(new Error('google_http_timeout')), timeoutMs);
+      const cleanup = () => {
+        clearTimeout(t);
+        tlsSock.off('data', onData);
+        tlsSock.off('error', onErr);
+        tlsSock.off('end', onEnd);
+      };
+      const onData = c => {
+        total += c.length;
+        textBuf += c.toString('utf8');
+        if (!headerParsed) {
+          const sep = textBuf.indexOf('\r\n\r\n');
+          if (sep !== -1) {
+            headerParsed = true;
+            const headStr = textBuf.slice(0, sep);
+            const mStatus = (headStr.split('\r\n')[0] || '').match(/^HTTP\/1\.[01]\s+(\d{3})/i);
+            statusCode = mStatus ? Number(mStatus[1]) : 0;
+            if (statusCode === 429 || statusCode === 403 || (statusCode >= 300 && statusCode < 400 && /\/sorry/i.test(headStr))) {
+              cleanup();
+              resolve({ blocked: true, statusCode });
+              return;
+            }
+            if (statusCode !== 200) {
+              cleanup();
+              resolve({ badStatus: statusCode });
+              return;
+            }
+            textBuf = textBuf.slice(sep + 4);
+          }
+        }
+        if (headerParsed) {
+          const mGl = textBuf.match(/"(?:INNERTUBE_CONTEXT_)?GL":"([A-Z]{2})"/);
+          if (mGl) {
+            cleanup();
+            resolve({ gl: normalizeCountryCode(mGl[1]) });
+            return;
+          }
+          if (textBuf.length > 16384) {
+            textBuf = textBuf.slice(-4096);
+          }
+        }
+        if (total >= 131072) {
+          cleanup();
+          resolve({ gl: '' });
+        }
+      };
+      const onErr = err => { cleanup(); reject(err); };
+      const onEnd = () => { cleanup(); resolve({ gl: '' }); };
+      tlsSock.on('data', onData);
+      tlsSock.once('error', onErr);
+      tlsSock.once('end', onEnd);
+    });
+    try { tlsSock.destroy(); } catch {}
+    try { tunnel.destroy(); } catch {}
+
+    if (result.blocked) return { ok: false, err: `google_blocked_${result.statusCode}` };
+    if (result.badStatus) return { ok: false, err: `google_http_${result.badStatus}` };
+    const gl = result.gl || '';
+    if (!gl) return { ok: false, err: 'google_gl_missing' };
+    if (GOOGLE_RESTRICTED_COUNTRIES.has(gl)) {
+      return { ok: false, err: `google_restricted_${gl}` };
+    }
+    if (PROXY_GOOGLE_LOC_MATCH && cand.cc && gl !== cand.cc) {
+      return { ok: false, err: `google_loc_mismatch_${gl}` };
+    }
+    return { ok: true, gl };
+  } catch (e) {
+    try { tlsSock?.destroy(); } catch {}
+    try { tunnel?.destroy(); } catch {}
+    return { ok: false, err: e?.code || e?.message || 'google_error' };
+  }
+}
+
 async function verifyProxyViaIpSb(cand, proto, timeoutMs, torExitSet = null) {
   const t0 = Date.now();
   let tunnel = null;
@@ -2430,7 +2555,7 @@ async function runProxiflyProbe(oldPools = {}) {
     }
   }));
 
-  if (PROXY_GEOIP_VERIFY || PROXY_CF_IPV4_VERIFY || PROXY_CF_LOC_MATCH) {
+  if (PROXY_GEOIP_VERIFY || PROXY_CF_IPV4_VERIFY || PROXY_CF_LOC_MATCH || (PROXY_GOOGLE_GEO_VERIFY && PROXY_GOOGLE_GEO_TARGETS.length > 0)) {
     const stage1Items = [];
     for (const proto of ['http', 'https', 'socks5', 'socks4']) {
       for (const n of aliveByProto[proto]) {
@@ -2469,6 +2594,22 @@ async function runProxiflyProbe(oldPools = {}) {
                   : (String(cfRes.err || '').startsWith('cf_loc_mismatch_')
                     ? 'CF地区不一致'
                     : `CF校验失败 (${String(cfRes.err || 'unknown').slice(0, 24)})`));
+              let entry = failReasons.get(reason);
+              if (!entry) { entry = { count: 0, samples: [] }; failReasons.set(reason, entry); }
+              entry.count++;
+              if (entry.samples.length < 3) entry.samples.push(`${item.proto}://${item.node.host}:${item.node.port}`);
+              continue;
+            }
+          }
+          if (matchesGoogleGeoTarget(item.proto, nextNode.cc)) {
+            const gRes = await verifyProxyViaGoogleGeo(nextNode, item.proto, Math.max(PROXY_GEOIP_TIMEOUT_MS, 6000));
+            if (!gRes.ok) {
+              const errStr = String(gRes.err || 'unknown');
+              const reason = errStr.startsWith('google_restricted_')
+                ? `Google受限地区 (${errStr.slice('google_restricted_'.length)})`
+                : (errStr.startsWith('google_loc_mismatch_')
+                  ? `Google地区不一致 (${errStr.slice('google_loc_mismatch_'.length)})`
+                  : `Google校验失败 (${errStr.slice(0, 24)})`);
               let entry = failReasons.get(reason);
               if (!entry) { entry = { count: 0, samples: [] }; failReasons.set(reason, entry); }
               entry.count++;
