@@ -118,6 +118,13 @@ const PROXY_GEMINI_TARGETS = (
     ? process.env.PROXY_GEMINI_TARGETS.split(/[,;\s]+/)
     : DEFAULT_PROXY_GEMINI_TARGETS
 ).map(s => s.trim()).filter(Boolean);
+const PROXY_RTT_FILTER = process.env.PROXY_RTT_FILTER !== 'false' && process.env.PROXY_RTT_FILTER !== '0'; // 默认开启：按 proto:CC:maxRttMs 规则剔除高延迟慢节点
+const DEFAULT_PROXY_RTT_RULES = ['https:US:1600']; // 支持 proto:CC:ms、*:CC:ms、proto:*:ms、*:*:ms 通配符（环境变量 PROXY_RTT_RULES 逗号分隔覆盖）
+const PROXY_RTT_RULES = (
+  process.env.PROXY_RTT_RULES !== undefined
+    ? process.env.PROXY_RTT_RULES.split(/[,;\s]+/)
+    : DEFAULT_PROXY_RTT_RULES
+).map(s => s.trim()).filter(Boolean);
 const PROXY_GEOIP_TIMEOUT_MS = Math.max(2000, Math.min(12000, Number(process.env.PROXY_GEOIP_TIMEOUT_MS) || 4500));
 const PROXY_GEOIP_CONCURRENCY = Math.max(5, Math.min(240, Number(process.env.PROXY_GEOIP_CONCURRENCY) || 100));
 const PROXY_MAX_PER_COUNTRY = Math.max(0, Number(process.env.PROXY_MAX_PER_COUNTRY) || 0);
@@ -2322,6 +2329,29 @@ function matchesGeminiTarget(proto, cc) {
   return PROXY_GEMINI_VERIFY && matchesProtoCountryTargets(PROXY_GEMINI_TARGETS, proto, cc);
 }
 
+function getMaxRttLimitForTarget(proto, cc) {
+  if (!PROXY_RTT_FILTER || !PROXY_RTT_RULES.length) return 0;
+  const p = String(proto || '').trim().toLowerCase();
+  const c = normalizeCountryCode(cc);
+  let bestLimit = 0;
+  for (const rawRule of PROXY_RTT_RULES) {
+    const rule = String(rawRule || '').trim();
+    if (!rule) continue;
+    const parts = rule.split(':');
+    if (parts.length !== 3) continue;
+    const pRule = parts[0].trim().toLowerCase();
+    const cRuleRaw = parts[1].trim();
+    const maxMs = Number(parts[2].trim());
+    if (!Number.isFinite(maxMs) || maxMs <= 0) continue;
+    const pMatch = pRule === '*' || pRule === 'all' || pRule === p;
+    const cMatch = cRuleRaw === '*' || /^all$/i.test(cRuleRaw) || (c && normalizeCountryCode(cRuleRaw) === c);
+    if (pMatch && cMatch) {
+      if (bestLimit === 0 || maxMs < bestLimit) bestLimit = maxMs;
+    }
+  }
+  return bestLimit;
+}
+
 async function verifyProxyViaGemini(cand, proto, timeoutMs) {
   let tunnel = null;
   let tlsSock = null;
@@ -2660,11 +2690,12 @@ async function runProxiflyProbe(oldPools = {}) {
 
   const stage2Stats = {
     geoip: { tested: 0, passed: 0 },
+    rtt: { tested: 0, passed: 0 },
     cf: { tested: 0, passed: 0 },
     google: { tested: 0, passed: 0 },
     gemini: { tested: 0, passed: 0 },
   };
-  if (PROXY_GEOIP_VERIFY || PROXY_CF_IPV4_VERIFY || PROXY_CF_LOC_MATCH || (PROXY_GOOGLE_GEO_VERIFY && PROXY_GOOGLE_GEO_TARGETS.length > 0) || (PROXY_GEMINI_VERIFY && PROXY_GEMINI_TARGETS.length > 0)) {
+  if (PROXY_GEOIP_VERIFY || PROXY_CF_IPV4_VERIFY || PROXY_CF_LOC_MATCH || (PROXY_GOOGLE_GEO_VERIFY && PROXY_GOOGLE_GEO_TARGETS.length > 0) || (PROXY_GEMINI_VERIFY && PROXY_GEMINI_TARGETS.length > 0) || (PROXY_RTT_FILTER && PROXY_RTT_RULES.length > 0)) {
     const stage1Items = [];
     for (const proto of ['http', 'https', 'socks5', 'socks4']) {
       for (const n of aliveByProto[proto]) {
@@ -2694,6 +2725,19 @@ async function runProxiflyProbe(oldPools = {}) {
             }
             stage2Stats.geoip.passed++;
             nextNode = vr.node;
+          }
+          const rttLimit = getMaxRttLimitForTarget(item.proto, nextNode.cc);
+          if (rttLimit > 0) {
+            stage2Stats.rtt.tested++;
+            if (typeof nextNode.rtt === 'number' && nextNode.rtt > rttLimit) {
+              const reason = `延迟超限 (>${rttLimit}ms)`;
+              let entry = failReasons.get(reason);
+              if (!entry) { entry = { count: 0, samples: [] }; failReasons.set(reason, entry); }
+              entry.count++;
+              if (entry.samples.length < 3) entry.samples.push(`${item.proto}://${item.node.host}:${item.node.port}(${nextNode.rtt}ms)`);
+              continue;
+            }
+            stage2Stats.rtt.passed++;
           }
           if (PROXY_CF_IPV4_VERIFY || PROXY_CF_LOC_MATCH) {
             stage2Stats.cf.tested++;
@@ -2809,6 +2853,7 @@ function printProxiflyProbeReport(proxyRes) {
   if (s2) {
     const parts = [];
     if (PROXY_GEOIP_VERIFY) parts.push(`GeoIP ${s2.geoip.passed}/${s2.geoip.tested}`);
+    if (PROXY_RTT_FILTER && PROXY_RTT_RULES.length && s2.rtt.tested > 0) parts.push(`RTT[${PROXY_RTT_RULES.join(',')}] ${s2.rtt.passed}/${s2.rtt.tested}`);
     if (PROXY_CF_IPV4_VERIFY || PROXY_CF_LOC_MATCH) parts.push(`CF-IPv4 ${s2.cf.passed}/${s2.cf.tested}`);
     if (PROXY_GOOGLE_GEO_VERIFY && PROXY_GOOGLE_GEO_TARGETS.length) {
       parts.push(`Google地区[${PROXY_GOOGLE_GEO_TARGETS.join(',')}] ${s2.google.passed}/${s2.google.tested}`);
