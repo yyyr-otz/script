@@ -45,7 +45,7 @@ const CIDR_BLACKLIST_V6 = [
 
 // 域名 DoH 实时过滤配置（默认开启：仅保留解析到标准 Cloudflare 段的域名）
 const DOMAIN_FILTER_ENABLE = process.env.DOMAIN_FILTER_ENABLE !== 'false' && process.env.DOMAIN_FILTER_ENABLE !== '0';
-const DOMAIN_FILTER_CONCURRENCY = Math.max(10, Math.min(80, Number(process.env.DOMAIN_FILTER_CONCURRENCY) || 40));
+const DOMAIN_FILTER_CONCURRENCY = Math.max(10, Math.min(160, Number(process.env.DOMAIN_FILTER_CONCURRENCY) || 60));
 const DOMAIN_FILTER_TIMEOUT_MS = Math.max(1500, Math.min(10000, Number(process.env.DOMAIN_FILTER_TIMEOUT_MS) || 4000));
 // 域名额外排除的 CF 特殊/企业段（除上面 CIDR_BLACKLIST_V4/V6 外）
 const DOMAIN_EXTRA_BLACKLIST_ENABLE = process.env.DOMAIN_EXTRA_BLACKLIST_ENABLE !== 'false' && process.env.DOMAIN_EXTRA_BLACKLIST_ENABLE !== '0';
@@ -93,7 +93,7 @@ const PROXY_COUNTRIES = (
     : DEFAULT_PROXY_COUNTRIES
 ).map(s => s.trim().toUpperCase()).map(s => s === 'UK' ? 'GB' : s).filter(s => /^[A-Z]{2}$/.test(s));
 const PROXY_PROBE_TIMEOUT_MS = Math.max(1500, Math.min(10000, Number(process.env.PROXY_PROBE_TIMEOUT_MS) || 3500));
-const PROXY_PROBE_CONCURRENCY = Math.max(20, Math.min(400, Number(process.env.PROXY_PROBE_CONCURRENCY) || 180));
+const PROXY_PROBE_CONCURRENCY = Math.max(20, Math.min(600, Number(process.env.PROXY_PROBE_CONCURRENCY) || 260));
 // Proxifly 节点校验与剔除开关（均支持环境变量覆盖，方便按需调整）
 const PROXY_SOCKS4_FILTER = process.env.PROXY_SOCKS4_FILTER === 'true' || process.env.PROXY_SOCKS4_FILTER === '1';        // 默认关闭：启用 socks4/socks4a（需配合预解析 IPv4 测试）；设为 true 则过滤
 const PROXY_GEOIP_VERIFY = process.env.PROXY_GEOIP_VERIFY !== 'false' && process.env.PROXY_GEOIP_VERIFY !== '0';   // 通过 api.ip.sb 校验真实出口国家
@@ -119,7 +119,7 @@ const PROXY_GEMINI_TARGETS = (
     : DEFAULT_PROXY_GEMINI_TARGETS
 ).map(s => s.trim()).filter(Boolean);
 const PROXY_GEOIP_TIMEOUT_MS = Math.max(2000, Math.min(12000, Number(process.env.PROXY_GEOIP_TIMEOUT_MS) || 4500));
-const PROXY_GEOIP_CONCURRENCY = Math.max(5, Math.min(120, Number(process.env.PROXY_GEOIP_CONCURRENCY) || 40));
+const PROXY_GEOIP_CONCURRENCY = Math.max(5, Math.min(240, Number(process.env.PROXY_GEOIP_CONCURRENCY) || 100));
 const PROXY_MAX_PER_COUNTRY = Math.max(0, Number(process.env.PROXY_MAX_PER_COUNTRY) || 0);
 
 
@@ -2658,6 +2658,12 @@ async function runProxiflyProbe(oldPools = {}) {
     }
   }));
 
+  const stage2Stats = {
+    geoip: { tested: 0, passed: 0 },
+    cf: { tested: 0, passed: 0 },
+    google: { tested: 0, passed: 0 },
+    gemini: { tested: 0, passed: 0 },
+  };
   if (PROXY_GEOIP_VERIFY || PROXY_CF_IPV4_VERIFY || PROXY_CF_LOC_MATCH || (PROXY_GOOGLE_GEO_VERIFY && PROXY_GOOGLE_GEO_TARGETS.length > 0) || (PROXY_GEMINI_VERIFY && PROXY_GEMINI_TARGETS.length > 0)) {
     const stage1Items = [];
     for (const proto of ['http', 'https', 'socks5', 'socks4']) {
@@ -2674,6 +2680,7 @@ async function runProxiflyProbe(oldPools = {}) {
           const item = stage1Items[gCursor++];
           let nextNode = item.node;
           if (PROXY_GEOIP_VERIFY) {
+            stage2Stats.geoip.tested++;
             const vr = await verifyProxyViaIpSb(nextNode, item.proto, PROXY_GEOIP_TIMEOUT_MS, torExitSet);
             if (!vr.ok || !vr.node) {
               const reason = vr.err === 'tor_exit'
@@ -2685,9 +2692,11 @@ async function runProxiflyProbe(oldPools = {}) {
               if (entry.samples.length < 3) entry.samples.push(`${item.proto}://${item.node.host}:${item.node.port}`);
               continue;
             }
+            stage2Stats.geoip.passed++;
             nextNode = vr.node;
           }
           if (PROXY_CF_IPV4_VERIFY || PROXY_CF_LOC_MATCH) {
+            stage2Stats.cf.tested++;
             const cfRes = await verifyProxyViaCfTrace(nextNode, item.proto, PROXY_GEOIP_TIMEOUT_MS, torExitSet);
             if (!cfRes.ok) {
               const reason = cfRes.err === 'tor_exit'
@@ -2703,8 +2712,10 @@ async function runProxiflyProbe(oldPools = {}) {
               if (entry.samples.length < 3) entry.samples.push(`${item.proto}://${item.node.host}:${item.node.port}`);
               continue;
             }
+            stage2Stats.cf.passed++;
           }
           if (matchesGoogleGeoTarget(item.proto, nextNode.cc)) {
+            stage2Stats.google.tested++;
             const gRes = await verifyProxyViaGoogleGeo(nextNode, item.proto, Math.max(PROXY_GEOIP_TIMEOUT_MS, 6000));
             if (!gRes.ok) {
               const errStr = String(gRes.err || 'unknown');
@@ -2719,8 +2730,10 @@ async function runProxiflyProbe(oldPools = {}) {
               if (entry.samples.length < 3) entry.samples.push(`${item.proto}://${item.node.host}:${item.node.port}`);
               continue;
             }
+            stage2Stats.google.passed++;
           }
           if (matchesGeminiTarget(item.proto, nextNode.cc)) {
+            stage2Stats.gemini.tested++;
             const gemRes = await verifyProxyViaGemini(nextNode, item.proto, Math.max(PROXY_GEOIP_TIMEOUT_MS, 6000));
             if (!gemRes.ok) {
               const errStr = String(gemRes.err || 'unknown');
@@ -2735,6 +2748,7 @@ async function runProxiflyProbe(oldPools = {}) {
               if (entry.samples.length < 3) entry.samples.push(`${item.proto}://${item.node.host}:${item.node.port}`);
               continue;
             }
+            stage2Stats.gemini.passed++;
           }
           aliveByProto[item.proto].push(nextNode);
         }
@@ -2768,7 +2782,7 @@ async function runProxiflyProbe(oldPools = {}) {
     }
   }
 
-  return { aliveByProto, statsByProto, rawTotal, socks4Filtered, reprobed, probed: list.length, failReasons };
+  return { aliveByProto, statsByProto, rawTotal, socks4Filtered, reprobed, probed: list.length, failReasons, stage2Stats };
 }
 
 function printProxiflyProbeReport(proxyRes) {
@@ -2791,13 +2805,26 @@ function printProxiflyProbeReport(proxyRes) {
     console.log(`  │ ${pad(proto.toUpperCase(), 8)} │ ${pad(st.probed, 6)} │ ${pad(st.kept, 6)} │ ${pad(fmtRtt(st), 16)} │ ${pad(ccStr.slice(0, 36), 36)} │`);
   }
   console.log('  └──────────┴────────┴────────┴──────────────────┴──────────────────────────────────────┘');
+  const s2 = proxyRes.stage2Stats;
+  if (s2) {
+    const parts = [];
+    if (PROXY_GEOIP_VERIFY) parts.push(`GeoIP ${s2.geoip.passed}/${s2.geoip.tested}`);
+    if (PROXY_CF_IPV4_VERIFY || PROXY_CF_LOC_MATCH) parts.push(`CF-IPv4 ${s2.cf.passed}/${s2.cf.tested}`);
+    if (PROXY_GOOGLE_GEO_VERIFY && PROXY_GOOGLE_GEO_TARGETS.length) {
+      parts.push(`Google地区[${PROXY_GOOGLE_GEO_TARGETS.join(',')}] ${s2.google.passed}/${s2.google.tested}`);
+    }
+    if (PROXY_GEMINI_VERIFY && PROXY_GEMINI_TARGETS.length) {
+      parts.push(`Gemini可用[${PROXY_GEMINI_TARGETS.join(',')}] ${s2.gemini.passed}/${s2.gemini.tested}`);
+    }
+    if (parts.length) console.log(`  🧪 [二阶段校验] ${parts.join(' | ')}`);
+  }
 
   const sortedFails = [...(failReasons || new Map()).entries()].sort((a, b) => b[1].count - a[1].count);
   if (sortedFails.length > 0) {
     console.log('  ┌──────────────────────────────────┬──────┬────────┬─────────────────────────────────────────────┐');
     console.log('  │ 代理失败原因                     │ 数量 │ 占比   │ 示例节点                                    │');
     console.log('  ├──────────────────────────────────┼──────┼────────┼─────────────────────────────────────────────┤');
-    for (const [reason, info] of sortedFails.slice(0, 8)) {
+    for (const [reason, info] of sortedFails.slice(0, 15)) {
       const pct = failedTotal ? `${((info.count / failedTotal) * 100).toFixed(1)}%` : '0.0%';
       console.log(`  │ ${pad(reason, 32)} │ ${pad(info.count, 4)} │ ${pad(pct, 6)} │ ${pad(info.samples.join(', ').slice(0, 43), 43)} │`);
     }
