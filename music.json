@@ -1,6 +1,6 @@
 {
-  "version": "1.1.0",
-  "updateLog": "v1.1.0：新增 Content-Range 防试听/假无损、跨平台同曲兜底、LRU 缓存轻验活、并发闸门与远端热更新配置",
+  "version": "1.1.1",
+  "updateLog": "v1.1.1：修复 Android QuickJS 无 setInterval 导致的秒报错；探针/Token 高优直通防队头阻塞；0ms onAbort 即时释放并发槽位并提速起播",
   "updateUrl": "https://gh.yyyrspeed.nyc.mn/yyyr/https://raw.githubusercontent.com/yyyr-otz/script/main/music.js",
   "xinghaiHost": "yy.kxwa.top",
   "disabledRoutes": [],
