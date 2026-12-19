@@ -75,7 +75,6 @@ fs.mkdirSync(OUT_DIR, { recursive: true });
 
 const OUTBOUND_POOL_KV_KEY = 'outbounds_pool.json';
 const DEFAULT_VPNGATE_URL = (process.env.VPNGATE_URL || 'https://www.vpngate.net/api/iphone/').trim();
-const FALLBACK_VPNGATE_URL = 'https://raw.githubusercontent.com/svg8bit/vpngate-pool/refs/heads/main/servers.csv';
 const DEFAULT_SSTP_COUNTRIES = ((process.env.SSTP_COUNTRIES || 'JP,KR,US').split(/[,\s]+/).map(s => s.trim().toUpperCase()).filter(s => /^[A-Z]{2}$/.test(s)));
 const SSTP_ENABLE = process.env.SSTP_ENABLE !== 'false' && process.env.SSTP_ENABLE !== '0';                     // 默认开启：VPNGate SSTP 探测
 const SSTP_PUBLIC_FILTER = process.env.SSTP_PUBLIC_FILTER !== 'false' && process.env.SSTP_PUBLIC_FILTER !== '0'; // 默认开启：剔除 public* 主机名及 219.100.37.* 公共高负载段
@@ -1125,27 +1124,14 @@ async function fetchCsvWithRetries(url, { retries = 3, timeoutMs = 40000, requir
 }
 
 async function fetchSstpCsv() {
-  const isOfficialPrimary = /vpngate\.net\/api\/iphone/i.test(DEFAULT_VPNGATE_URL);
-  let csvText = await fetchCsvWithRetries(DEFAULT_VPNGATE_URL, {
+  const isOfficial = /vpngate\.net\/api\/iphone/i.test(DEFAULT_VPNGATE_URL);
+  const csvText = await fetchCsvWithRetries(DEFAULT_VPNGATE_URL, {
     retries: 3,
-    timeoutMs: isOfficialPrimary ? 40000 : 15000,
-    requireEofMarker: isOfficialPrimary,
-    label: isOfficialPrimary ? 'vpngate-iphone' : 'vpngate-primary'
+    timeoutMs: isOfficial ? 40000 : 15000,
+    requireEofMarker: isOfficial,
+    label: 'vpngate'
   });
-  let sourceName = isOfficialPrimary ? 'vpngate-iphone' : 'vpngate-pool';
-
-  if (!csvText && DEFAULT_VPNGATE_URL !== FALLBACK_VPNGATE_URL) {
-    console.warn('  ↪️ 主源多次拉取失败，回退到备用镜像源...');
-    const isOfficialFallback = /vpngate\.net\/api\/iphone/i.test(FALLBACK_VPNGATE_URL);
-    csvText = await fetchCsvWithRetries(FALLBACK_VPNGATE_URL, {
-      retries: 2,
-      timeoutMs: isOfficialFallback ? 40000 : 15000,
-      requireEofMarker: isOfficialFallback,
-      label: isOfficialFallback ? 'vpngate-iphone' : 'vpngate-pool'
-    });
-    if (csvText) sourceName = isOfficialFallback ? 'vpngate-iphone' : 'vpngate-pool';
-  }
-  return { csvText, sourceName };
+  return { csvText, sourceName: 'vpngate' };
 }
 
 async function runSstpProbe(csvText, sourceName, oldAliveList = [], htmlText = '') {
@@ -3445,10 +3431,13 @@ async function main() {
       socks4: nextSocks4List
     };
     const poolData = {
-      version: 1,
+      version: 2,
       updated: nowMs,
-      source: nextSstpSource,
-      countries: DEFAULT_SSTP_COUNTRIES,
+      sources: {
+        sstp: nextSstpSource || 'vpngate',
+        turn: 'always-online-stun',
+        proxy: 'proxifly'
+      },
       summary: buildOutboundPoolSummary(nextPools),
       pools: nextPools
     };
