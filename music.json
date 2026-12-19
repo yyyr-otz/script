@@ -1,7 +1,7 @@
 {
   "version": "1.1.0",
   "updateLog": "v1.1.0：新增 Content-Range 防试听/假无损、跨平台同曲兜底、LRU 缓存轻验活、并发闸门与远端热更新配置",
-  "updateUrl": "https://gh.yyyrspeed.nyc.mn/yyyr/https://raw.githubusercontent.com/yyyr-otz/script/refs/heads/main/music.js",
+  "updateUrl": "https://gh.yyyrspeed.nyc.mn/yyyr/https://raw.githubusercontent.com/yyyr-otz/script/main/music.js",
   "xinghaiHost": "yy.kxwa.top",
   "disabledRoutes": [],
   "routeOverrides": {
