@@ -1,7 +1,7 @@
 /*!
  * @name 自用免登录轻量融合源 (6平台)
  * @description 免登录无卡密纯明文聚合源：网易/QQ/酷我/酷狗/咪咕/汽水；去重后端 + 阶梯竞速 + 魔数/试听体积校验 + 跨平台同曲兜底 + 缓存轻验活 + 远端热配置
- * @version v1.1.1
+ * @version v1.1.2
  * @author Custom-Lite
  * @homepage https://github.com/yyyr-otz/script/blob/main/music.js
  * @preserve
@@ -43,7 +43,7 @@ const USER_CONFIG = {
 })(__scope, function () {
   'use strict';
 
-  var VERSION = '1.1.1';
+  var VERSION = '1.1.2';
   var _setTimeout = typeof setTimeout === 'function' ? setTimeout : null;
   var _clearTimeout = typeof clearTimeout === 'function' ? clearTimeout : function () {};
 
@@ -99,6 +99,8 @@ const USER_CONFIG = {
     enableBinaryProbe: true,
     trialMinDurationSec: 90,           // 歌曲时长 > 90s 且体积 < 600KB 判为 30s 试听
     trialMaxBytes: 600 * 1024,
+    trial60sMinDurationSec: 120,
+    trial60sMaxBytes: Math.round(2.2 * 1024 * 1024), // 拦截酷狗等 60s VIP 试听 M4A (~1.57MB)
     losslessMinDurationSec: 120,       // 歌曲时长 > 120s 且 flac 体积 < 5MB 判为假无损
     losslessMinBytes: 5 * 1024 * 1024,
     xinghaiHost: 'yy.kxwa.top',
@@ -667,7 +669,7 @@ const USER_CONFIG = {
     }
 
     // ---------- 64 字节二进制魔数 + FLAC 头 + Content-Range 试听/假无损校验 ----------
-    async function verifyMediaUrl(url, quality, musicInfo, signal) {
+    async function verifyMediaUrl(url, source, quality, musicInfo, signal) {
       var clean = normalizeUrl(url);
       if (!clean) throw new Error('无效音频URL');
       if (looksLikeTrialUrl(clean)) throw new Error('拦截试听片段URL');
@@ -694,11 +696,29 @@ const USER_CONFIG = {
           throw new Error('响应为非音频内容: ' + ct);
         }
 
-        // Content-Range 总字节数校验（隐形 30s 试听 & 假无损）
+        var bytes = toBytes(resp.rawBytes !== undefined ? resp.rawBytes : resp.body);
+        var magic = '';
+        if (bytes && bytes.length >= 4) {
+          if (isTextLike(bytes)) throw new Error('响应体为HTML/JSON报错文本');
+          magic = detectAudioMagic(bytes);
+        }
+
+        // Content-Range 总字节数校验（隐形 30s 试听、酷狗 60s M4A 试听 & 假无损）
         var totalBytes = parseTotalBytes(headers);
         var durSec = parseDurationSec(musicInfo);
+        var isM4a = magic === 'm4a' || ct.indexOf('mp4') >= 0 || ct.indexOf('m4a') >= 0 || /\.m4a(\?|$)/i.test(clean);
         if (totalBytes > 0 && durSec > cfg.trialMinDurationSec && totalBytes < cfg.trialMaxBytes) {
           throw new Error('拦截隐形试听片段(' + Math.round(totalBytes / 1024) + 'KB/' + durSec + 's)');
+        }
+        if (
+          totalBytes > 0 &&
+          totalBytes < cfg.trial60sMaxBytes &&
+          (
+            (durSec > cfg.trial60sMinDurationSec && (source === 'kg' || isM4a || LOSSLESS_SET[quality])) ||
+            (durSec === 0 && LOSSLESS_SET[quality] && (source === 'kg' || isM4a))
+          )
+        ) {
+          throw new Error('拦截60s试听片段(' + (totalBytes / 1048576).toFixed(2) + 'MB/' + (durSec || '?') + 's)');
         }
         if (
           cfg.mode === 'quality' &&
@@ -710,10 +730,7 @@ const USER_CONFIG = {
           throw new Error('拦截假无损(' + (totalBytes / 1048576).toFixed(1) + 'MB/' + durSec + 's)');
         }
 
-        var bytes = toBytes(resp.rawBytes !== undefined ? resp.rawBytes : resp.body);
         if (bytes && bytes.length >= 4) {
-          if (isTextLike(bytes)) throw new Error('响应体为HTML/JSON报错文本');
-          var magic = detectAudioMagic(bytes);
           if (magic === 'flac' && cfg.mode === 'quality' && (quality === 'hires' || quality === 'flac24bit')) {
             var finfo = parseFlacStreamInfo(bytes);
             if (finfo && finfo.bitsPerSample < 24 && finfo.sampleRate <= 48000) {
@@ -723,7 +740,7 @@ const USER_CONFIG = {
         }
       } catch (err) {
         var msg = String((err && err.message) || err);
-        if (/音频探针HTTP|非音频|报错文本|拦截隐形试听|拦截假无损|拦截假HiRes|aborted/i.test(msg)) throw err;
+        if (/音频探针HTTP|非音频|报错文本|拦截隐形试听|拦截60s试听|拦截假无损|拦截假HiRes|aborted/i.test(msg)) throw err;
         if (!isAllowedMediaHost(clean)) throw err;
       }
       return clean;
@@ -1273,7 +1290,7 @@ const USER_CONFIG = {
 
           Promise.resolve()
             .then(function () { return route.run(source, info, quality, signal); })
-            .then(function (rawUrl) { return verifyMediaUrl(rawUrl, quality, info, signal); })
+            .then(function (rawUrl) { return verifyMediaUrl(rawUrl, source, quality, info, signal); })
             .then(function (validUrl) {
               inFlightCount--;
               if (finished) return;
