@@ -1,8 +1,9 @@
 /*!
  * @name 自用免登录轻量融合源 (6平台)
- * @description 免登录无卡密纯明文聚合源：网易/QQ/酷我/酷狗/咪咕/汽水；去重后端 + 阶梯竞速 + 魔数/试听体积校验 + 跨平台同曲兜底 + 缓存轻验活 + 可选远端热配置
+ * @description 免登录无卡密纯明文聚合源：网易/QQ/酷我/酷狗/咪咕/汽水；去重后端 + 阶梯竞速 + 魔数/试听体积校验 + 跨平台同曲兜底 + 缓存轻验活 + 远端热配置
  * @version v1.1.0
  * @author Custom-Lite
+ * @homepage https://github.com/yyyr-otz/script/blob/main/music.js
  * @preserve
  */
 
@@ -11,7 +12,7 @@ const USER_CONFIG = {
   MODE: 'fast',                      // 'fast'（秒播优先，允许音质自动降级） | 'quality'（严格音质，拒绝假无损与降级）
   CROSS_PLATFORM_FALLBACK: true,     // 原平台版权灰歌自动换酷我/咪咕同曲兜底（时长误差 ≤ 3 秒）
   ENABLE_QS: true,                   // 是否启用汽水音乐 (qs) 平台
-  REMOTE_ROUTES_URL: '',             // 可选：远端热更新配置 JSON 地址（留空不请求，2 秒超时，失败自动用本地表）
+  REMOTE_ROUTES_URL: 'https://gh.yyyrspeed.nyc.mn/yyyr/https://raw.githubusercontent.com/yyyr-otz/script/refs/heads/main/music.json', // 远端热更新配置 JSON 地址（留空不请求，2 秒超时，失败自动用本地表）
   DEBUG_LOG: false,                  // 排障开关：设为 true 后在控制台打印命中线路、耗时与拦截原因
 };
 // ====================================================================
