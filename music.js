@@ -1,7 +1,7 @@
 /*!
  * @name 自用免登录轻量融合源 (6平台)
  * @description 免登录无卡密纯明文聚合源：网易/QQ/酷我/酷狗/咪咕/汽水；去重后端 + 阶梯竞速 + 魔数/试听体积校验 + 跨平台同曲兜底 + 缓存轻验活 + 远端热配置
- * @version v1.1.0
+ * @version v1.1.1
  * @author Custom-Lite
  * @homepage https://github.com/yyyr-otz/script/blob/main/music.js
  * @preserve
@@ -43,7 +43,39 @@ const USER_CONFIG = {
 })(__scope, function () {
   'use strict';
 
-  var VERSION = '1.1.0';
+  var VERSION = '1.1.1';
+  var _setTimeout = typeof setTimeout === 'function' ? setTimeout : null;
+  var _clearTimeout = typeof clearTimeout === 'function' ? clearTimeout : function () {};
+
+  function createSignal(parent) {
+    var listeners = [];
+    var sig = {
+      _aborted: false,
+      get aborted() { return this._aborted || !!(parent && parent.aborted); },
+      set aborted(v) {
+        if (v && !this._aborted) {
+          this._aborted = true;
+          var list = listeners.splice(0);
+          for (var i = 0; i < list.length; i++) {
+            try { list[i](); } catch (_) {}
+          }
+        }
+      },
+      onAbort: function (fn) {
+        if (typeof fn !== 'function') return function () {};
+        if (this.aborted) { try { fn(); } catch (_) {} return function () {}; }
+        listeners.push(fn);
+        return function () {
+          var idx = listeners.indexOf(fn);
+          if (idx >= 0) listeners.splice(idx, 1);
+        };
+      },
+    };
+    if (parent && typeof parent.onAbort === 'function') {
+      parent.onAbort(function () { sig.aborted = true; });
+    }
+    return sig;
+  }
 
   // ==================== 默认运行参数 ====================
   var DEFAULT_CONFIG = {
@@ -51,13 +83,13 @@ const USER_CONFIG = {
     crossPlatformFallback: true,       // 原平台全失败时跨平台换酷我/咪咕同曲
     debugLog: false,
     requestTimeoutMs: 6500,
-    probeTimeoutMs: 2800,
+    probeTimeoutMs: 1800,
     recheckTimeoutMs: 1000,            // 缓存 3-15 分钟轻验活超时
     totalTimeoutMs: 11000,
-    raceHeadroomMs: 700,               // 第 1 顺位先跑 700ms
+    raceHeadroomMs: 450,               // 第 1 顺位先跑 700ms
     raceStepMs: 250,                   // 后续顺位每隔 250ms 递增发车
     raceMaxDelayMs: 1200,
-    maxConcurrentHttp: 6,              // 全局并发请求闸门
+    maxConcurrentHttp: 12,              // 全局并发请求闸门
     abortPreviousOnSwitch: true,       // 快速连点切歌自动中止上一首未完成取链
     cooldownMs: 20 * 60 * 1000,
     cooldownFailures: 2,
@@ -458,22 +490,34 @@ const USER_CONFIG = {
     }
 
     function doRequest(reqOpts) {
+      var req = {
+        url: reqOpts.url,
+        method: reqOpts.method || 'GET',
+        headers: reqOpts.headers || {},
+        body: reqOpts.body,
+        timeout: reqOpts.timeout || cfg.requestTimeoutMs,
+        signal: reqOpts.signal,
+        binary: !!reqOpts.binary,
+      };
+      if (reqOpts.signal && reqOpts.signal.aborted) {
+        return Promise.reject(new Error('aborted'));
+      }
+      // 高优先级请求（音频探针 / 缓存验活 / 星海令牌）直通，绕过普通并发队列防队头阻塞
+      if (reqOpts.priority) {
+        return Promise.resolve().then(function () { return httpAdapter.request(req); });
+      }
       return new Promise(function (resolve, reject) {
-        if (reqOpts.signal && reqOpts.signal.aborted) return reject(new Error('aborted'));
-        httpQueue.push({
-          req: {
-            url: reqOpts.url,
-            method: reqOpts.method || 'GET',
-            headers: reqOpts.headers || {},
-            body: reqOpts.body,
-            timeout: reqOpts.timeout || cfg.requestTimeoutMs,
-            signal: reqOpts.signal,
-            binary: !!reqOpts.binary,
-          },
-          signal: reqOpts.signal,
-          resolve: resolve,
-          reject: reject,
-        });
+        var job = { req: req, signal: reqOpts.signal, resolve: resolve, reject: reject };
+        if (reqOpts.signal && typeof reqOpts.signal.onAbort === 'function') {
+          reqOpts.signal.onAbort(function () {
+            var idx = httpQueue.indexOf(job);
+            if (idx >= 0) {
+              httpQueue.splice(idx, 1);
+              reject(new Error('aborted'));
+            }
+          });
+        }
+        httpQueue.push(job);
         drainQueue();
       });
     }
@@ -538,6 +582,7 @@ const USER_CONFIG = {
           headers: { Range: 'bytes=0-0', 'User-Agent': 'Mozilla/5.0' },
           signal: signal,
           binary: true,
+          priority: true,
         });
         var sc = Number(r.statusCode || 0);
         if (sc >= 200 && sc < 400) {
@@ -605,6 +650,7 @@ const USER_CONFIG = {
               method: 'GET',
               timeout: 5000,
               headers: { 'User-Agent': 'lx-music', 'X-Client': 'LX-Lite-Source/' + VERSION },
+              priority: true,
             });
             var data = safeJsonParse(resp.body);
             var tk = data && data.data && data.data.token;
@@ -615,7 +661,7 @@ const USER_CONFIG = {
             }
           } catch (_) {}
           return '';
-        })().finally(function () { xhState.promise = null; });
+        })().then(function (v) { xhState.promise = null; return v; }, function (e) { xhState.promise = null; throw e; });
       }
       return xhState.promise;
     }
@@ -636,6 +682,7 @@ const USER_CONFIG = {
           headers: { Range: 'bytes=0-63', 'User-Agent': 'Mozilla/5.0' },
           signal: signal,
           binary: true,
+          priority: true,
         });
         var status = Number(resp.statusCode || 0);
         if (status < 200 || status >= 400) {
@@ -1196,16 +1243,18 @@ const USER_CONFIG = {
         var errors = [];
 
         function cleanup() {
-          for (var i = 0; i < timers.length; i++) clearTimeout(timers[i]);
+          for (var i = 0; i < timers.length; i++) _clearTimeout(timers[i]);
           for (var j = 0; j < signals.length; j++) signals[j].aborted = true;
         }
 
-        timers.push(setTimeout(function () {
-          if (finished) return;
-          finished = true;
-          cleanup();
-          reject(new Error('取链总超时(' + cfg.totalTimeoutMs + 'ms)'));
-        }, cfg.totalTimeoutMs));
+        if (_setTimeout) {
+          timers.push(_setTimeout(function () {
+            if (finished) return;
+            finished = true;
+            cleanup();
+            reject(new Error('取链总超时(' + cfg.totalTimeoutMs + 'ms)'));
+          }, cfg.totalTimeoutMs));
+        }
 
         function launch(idx) {
           if (finished || launched[idx]) return;
@@ -1218,11 +1267,7 @@ const USER_CONFIG = {
           inFlightCount++;
           var route = routes[idx];
           var host = route.getHost ? route.getHost() : '';
-          var signal = {
-            get aborted() { return this._aborted || !!(parentSignal && parentSignal.aborted); },
-            set aborted(v) { this._aborted = !!v; },
-            _aborted: false,
-          };
+          var signal = createSignal(parentSignal);
           signals.push(signal);
           var t0 = Date.now();
 
@@ -1270,8 +1315,8 @@ const USER_CONFIG = {
         for (var i = 0; i < total; i++) {
           (function (index) {
             var delay = raceDelayFor(index);
-            if (delay <= 0) launch(index);
-            else timers.push(setTimeout(function () { launch(index); }, delay));
+            if (delay <= 0 || !_setTimeout) launch(index);
+            else timers.push(_setTimeout(function () { launch(index); }, delay));
           })(i);
         }
       });
@@ -1324,7 +1369,7 @@ const USER_CONFIG = {
         dbg('切歌中止旧任务:', activeTrackKey);
         activeTrackSignal.aborted = true;
       }
-      var taskSignal = { aborted: false };
+      var taskSignal = createSignal(null);
       activeTrackSignal = taskSignal;
       activeTrackKey = cacheKey;
 
@@ -1367,12 +1412,14 @@ const USER_CONFIG = {
           }
           throw primaryErr;
         }
-      })().finally(function () {
+      })().then(function (v) {
         inflight.delete(cacheKey);
-        if (activeTrackSignal === taskSignal) {
-          activeTrackSignal = null;
-          activeTrackKey = '';
-        }
+        if (activeTrackSignal === taskSignal) { activeTrackSignal = null; activeTrackKey = ''; }
+        return v;
+      }, function (e) {
+        inflight.delete(cacheKey);
+        if (activeTrackSignal === taskSignal) { activeTrackSignal = null; activeTrackKey = ''; }
+        throw e;
       });
 
       inflight.set(cacheKey, task);
@@ -1453,12 +1500,15 @@ const USER_CONFIG = {
   var __LX_LITE_RESOLVER__ = __scope.__LX_LITE_RESOLVER__;
   // === [2/2] LX Shell ===
 /**
- * shells/lx.js — 洛雪音乐 LX Music 外壳（v1.1.0，支持 USER_CONFIG 与远端热更新配置）
+ * shells/lx.js — 洛雪音乐 LX Music 外壳（v1.1.1，零 setInterval 依赖，兼容桌面端 Electron 与 Android QuickJS）
  */
 (function () {
   'use strict';
 
-  var lx = globalThis.lx;
+  var lx = (typeof globalThis !== 'undefined' && globalThis.lx)
+    ? globalThis.lx
+    : (typeof window !== 'undefined' && window.lx ? window.lx : null);
+
   if (!lx || !lx.request || !lx.on || !lx.send) {
     throw new Error('当前环境未提供 globalThis.lx 宿主接口');
   }
@@ -1473,6 +1523,31 @@ const USER_CONFIG = {
           return reject(new Error('aborted'));
         }
         var settled = false;
+        var cancelFn = null;
+        var unsubAbort = null;
+
+        function finish(err, value) {
+          if (settled) return;
+          settled = true;
+          if (unsubAbort) {
+            try { unsubAbort(); } catch (_) {}
+            unsubAbort = null;
+          }
+          if (err) reject(err);
+          else resolve(value);
+        }
+
+        // 0ms 事件回调式中止：不依赖 setInterval，且无论宿主是否返回 cancel 函数都立即释放并发槽位
+        if (opts.signal && typeof opts.signal.onAbort === 'function') {
+          unsubAbort = opts.signal.onAbort(function () {
+            if (settled) return;
+            if (typeof cancelFn === 'function') {
+              try { cancelFn(); } catch (_) {}
+            }
+            finish(new Error('aborted'));
+          });
+        }
+
         var reqOpts = {
           method: opts.method || 'GET',
           headers: opts.headers || {},
@@ -1481,33 +1556,23 @@ const USER_CONFIG = {
         if (opts.body !== undefined) {
           reqOpts.body = opts.body;
         }
-        var cancel = lx.request(opts.url, reqOpts, function (err, resp, body) {
-          if (settled) return;
-          settled = true;
-          if (opts.signal && opts.signal.aborted) return reject(new Error('aborted'));
-          if (err) return reject(err);
-          var r = resp && typeof resp === 'object' ? resp : {};
-          var payload = r.body !== undefined ? r.body : body;
-          resolve({
-            statusCode: r.statusCode || 200,
-            headers: r.headers || {},
-            body: payload,
-            rawBytes: opts.binary ? payload : undefined,
+
+        try {
+          cancelFn = lx.request(opts.url, reqOpts, function (err, resp, body) {
+            if (settled) return;
+            if (opts.signal && opts.signal.aborted) return finish(new Error('aborted'));
+            if (err) return finish(err);
+            var r = resp && typeof resp === 'object' ? resp : {};
+            var payload = r.body !== undefined ? r.body : body;
+            finish(null, {
+              statusCode: r.statusCode || 200,
+              headers: r.headers || {},
+              body: payload,
+              rawBytes: opts.binary ? payload : undefined,
+            });
           });
-        });
-        if (opts.signal && typeof cancel === 'function') {
-          var checkTimer = setInterval(function () {
-            if (settled) {
-              clearInterval(checkTimer);
-              return;
-            }
-            if (opts.signal.aborted) {
-              clearInterval(checkTimer);
-              settled = true;
-              try { cancel(); } catch (_) {}
-              reject(new Error('aborted'));
-            }
-          }, 80);
+        } catch (syncErr) {
+          finish(syncErr);
         }
       });
     },
