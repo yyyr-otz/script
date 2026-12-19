@@ -1,0 +1,126 @@
+{
+  "version": "1.1.0",
+  "updateLog": "v1.1.0：新增 Content-Range 防试听/假无损、跨平台同曲兜底、LRU 缓存轻验活、并发闸门与远端热更新配置",
+  "updateUrl": "https://gh.yyyrspeed.nyc.mn/yyyr/https://raw.githubusercontent.com/yyyr-otz/script/refs/heads/main/music.js",
+  "xinghaiHost": "yy.kxwa.top",
+  "disabledRoutes": [],
+  "routeOverrides": {
+    "wy:gdstudio": {
+      "api": "https://music-api.gdstudio.xyz/api.php?use_xbridge3=true&loader_name=forest&need_sec_link=1&sec_link_scene=im&theme=light&types=url&source=netease&id={id}&br={quality}"
+    },
+    "wy:wwwweb": {
+      "api": "https://c.wwwweb.top/music/url"
+    },
+    "wy:haitangw": {
+      "api": "https://musicserver.haitangw.cc/v1/music/resolve-url"
+    },
+    "wy:nianxin": {
+      "api": "https://mcp.nianxinxz.com/share/ceshi/wy.php?id={id}&level={quality}"
+    },
+    "wy:hyw": {
+      "api": "http://103.79.184.97/api/music/url?platform=wy&songId={id}&quality={quality}&key=6C1F-53W0-GRKI-EVFG"
+    },
+    "wy:outer128": {
+      "api": "https://music.163.com/song/media/outer/url?id={id}.mp3"
+    },
+    "tx:vkeys": {
+      "api": "https://api.vkeys.cn/v2/music/tencent/geturl?mid={id}&quality={quality}"
+    },
+    "tx:haitangw": {
+      "api": "https://musicserver.haitangw.cc/v1/music/resolve-url"
+    },
+    "tx:hyw": {
+      "api": "http://103.79.184.97/api/music/url?source=tx&songId={id}&quality={quality}&key=6C1F-53W0-GRKI-EVFG"
+    },
+    "tx:s01s": {
+      "api": "https://tang.api.s01s.cn/music_open_api.php?mid={id}"
+    },
+    "tx:cyapi": {
+      "api": "https://cyapi.top/API/qq_music.php?apikey=1ffdf5733f5d538760e63d7e46ba17438d9f7b9dfc18c51be1109386fd74c3a1&type=json&mid={id}&quality={quality}"
+    },
+    "kw:nmobi": {
+      "api": "http://nmobi.kuwo.cn/mobi.s?f=web&user=0&source=kwplayerhd_ar_6.6.6.6_tianbao_T1A_qirui.apk&type=convert_url_with_sign&rid={id}&br={quality}"
+    },
+    "kw:haitangw": {
+      "api": "https://musicserver.haitangw.cc/v1/music/resolve-url"
+    },
+    "kw:nianxin": {
+      "api": "https://mcp.nianxinxz.com/share/ceshi/kw.php?id={id}&level={quality}"
+    },
+    "kw:anti128": {
+      "api": "https://antiserver.kuwo.cn/anti.s?type=convert_url&rid={id}&format=mp3&response=url"
+    },
+    "kg:hyw": {
+      "api": "http://103.79.184.97/api/music/url?source=kg&songId={id}&quality={quality}&key=6C1F-53W0-GRKI-EVFG"
+    },
+    "kg:haitangw": {
+      "api": "https://musicserver.haitangw.cc/v1/music/resolve-url"
+    },
+    "kg:nianxin": {
+      "api": "https://mcp.nianxinxz.com/share/ceshi/kg.php?id={id}&level={quality}"
+    },
+    "kg:mobile128": {
+      "api": "https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash={id}"
+    },
+    "mg:web_playinfo": {
+      "api": "https://music.migu.cn/v3/api/music/audioPlayer/getPlayInfo?copyrightId={id}&type={quality}"
+    },
+    "mg:haitangw": {
+      "api": "https://musicserver.haitangw.cc/v1/music/resolve-url"
+    },
+    "mg:oiapi": {
+      "api": "https://oiapi.net/api/MiGu_Music?msg={keyword}&br={quality}&n=1"
+    },
+    "qs:vsaa": {
+      "api": "https://api.vsaa.cn/api/music.qishui.vip?act=song&id={id}&quality={quality}"
+    },
+    "qs:h5": {
+      "api": "https://api.qishui.com/luna/h5/track?track_id={id}"
+    }
+  },
+  "_allRouteIds": {
+    "wy": [
+      "wy:gdstudio",
+      "wy:wwwweb",
+      "wy:xinghai",
+      "wy:haitangw",
+      "wy:nianxin",
+      "wy:hyw",
+      "wy:outer128"
+    ],
+    "tx": [
+      "tx:vkeys",
+      "tx:xinghai",
+      "tx:haitangw",
+      "tx:hyw",
+      "tx:s01s",
+      "tx:cyapi"
+    ],
+    "kw": [
+      "kw:nmobi",
+      "kw:xinghai",
+      "kw:haitangw",
+      "kw:nianxin",
+      "kw:anti128"
+    ],
+    "kg": [
+      "kg:xinghai",
+      "kg:hyw",
+      "kg:haitangw",
+      "kg:nianxin",
+      "kg:mobile128"
+    ],
+    "mg": [
+      "mg:official_listen",
+      "mg:web_playinfo",
+      "mg:xinghai",
+      "mg:haitangw",
+      "mg:oiapi"
+    ],
+    "qs": [
+      "qs:xinghai",
+      "qs:vsaa",
+      "qs:h5"
+    ]
+  }
+}
