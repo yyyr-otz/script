@@ -13,8 +13,10 @@ const CF_API_TOKEN = (process.env.CF_API_TOKEN || '').trim();
 const FORCE_UPDATE = process.env.FORCE_UPDATE === 'true' || process.env.FORCE_UPDATE === '1';
 // 全局历史池黑名单清洗开关：false(默认)=仅过滤新拉取内容；true=对所有现有 perm 与 hot 历史池执行黑名单剔除
 const PURGE_EXISTING_POOLS = process.env.PURGE_EXISTING_POOLS === 'true' || process.env.PURGE_EXISTING_POOLS === '1';
-// 热库与永续池仅保留 Cloudflare 官方网段开关（不影响 best_ips_pool.txt 订阅与 yxip-v4/v6）：true(默认)=新入库及历史热库/永续池均剔除非 CF 官方段
+// 热库与永续池仅保留 Cloudflare 白名单 ASN/官方网段开关（不影响 best_ips_pool.txt 订阅与 yxip-v4/v6）：true(默认)=仅清洗新拉取待入库网段
 const CIDR_POOL_CF_OFFICIAL_ONLY = process.env.CIDR_POOL_CF_OFFICIAL_ONLY !== 'false' && process.env.CIDR_POOL_CF_OFFICIAL_ONLY !== '0';
+// 历史热库与永续池全量非 CF 段清洗开关（Action 参数，默认 false，仅在需要回溯清洗历史 KV 时开启，避免日常多余 KV 读写）
+const PURGE_NON_CF_EXISTING = process.env.PURGE_NON_CF_EXISTING === 'true' || process.env.PURGE_NON_CF_EXISTING === '1';
 const DEFAULT_CF_WHITELIST_ASNS = ['AS13335', 'AS209242', 'AS132892', 'AS394536']; // 动态从 RIPEstat 拉取这些 Cloudflare ASN 的实时宣告前缀并入白名单（基线始终包含官方静态段）
 const CF_WHITELIST_ASNS = (
   process.env.CF_WHITELIST_ASNS !== undefined
@@ -3215,8 +3217,8 @@ async function main() {
     writeReleaseAsset('cidr64.txt', Object.keys(poolCidr64Map).join('\n'));
   }
 
-  console.log(`==> 2. 更新 CIDR 热库与永续池 (全局黑名单清洗: ${PURGE_EXISTING_POOLS ? '开启' : '关闭'}, 仅CF官方段: ${CIDR_POOL_CF_OFFICIAL_ONLY ? '开启' : '关闭'})...`);
-  if ((allAggregatedIps.length > 0 && (anyUpstreamChanged || FORCE_UPDATE)) || PURGE_EXISTING_POOLS || CIDR_POOL_CF_OFFICIAL_ONLY) {
+  console.log(`==> 2. 更新 CIDR 热库与永续池 (历史黑名单清洗: ${PURGE_EXISTING_POOLS ? '开启' : '关闭'}, 历史非CF清洗: ${PURGE_NON_CF_EXISTING ? '开启' : '关闭'}, 新入库CF白名单: ${CIDR_POOL_CF_OFFICIAL_ONLY ? '开启' : '关闭'})...`);
+  if ((allAggregatedIps.length > 0 && (anyUpstreamChanged || FORCE_UPDATE)) || PURGE_EXISTING_POOLS || PURGE_NON_CF_EXISTING) {
 
     const [g4, raw6, perm4Raw, perm48Raw] = await Promise.all([
       kvGetJson('hot_cidr4.json', {}),
@@ -3227,14 +3229,14 @@ async function main() {
 
     let baseG4 = g4 || {};
     let hotPurged4 = 0;
-    if (PURGE_EXISTING_POOLS || CIDR_POOL_CF_OFFICIAL_ONLY) {
-      const p = purgeHotDict(baseG4, false, PURGE_EXISTING_POOLS, CIDR_POOL_CF_OFFICIAL_ONLY);
+    if (PURGE_EXISTING_POOLS || PURGE_NON_CF_EXISTING) {
+      const p = purgeHotDict(baseG4, false, PURGE_EXISTING_POOLS, PURGE_NON_CF_EXISTING);
       baseG4 = p.dict;
       hotPurged4 = p.purged;
     }
     const res4 = mergeCidrDict(baseG4, poolCidr4Map, ip => isPublicIPv4(ip) && (!CIDR_POOL_CF_OFFICIAL_ONLY || isCfOfficialV4(ip)), CIDR_POLICY.v4.maxIps, CIDR_POLICY.v4.maxCapacity, nowIso, nowMs, allFreshSet, CIDR_POLICY.roundMs, CIDR_POLICY.v4.strengthK);
     const hot4Changed = res4.changed || hotPurged4 > 0;
-    console.log(`  📊 热库统计: /24=${Object.keys(res4.dict).length} (${hot4Changed ? '有更新' : '无变化'}${hotPurged4 ? `, 清洗剔除 ${hotPurged4}` : ''})`);
+    console.log(`  📊 热库统计: /24=${Object.keys(res4.dict).length} (${hot4Changed ? '有更新' : '无变化'}${hotPurged4 ? `, 历史清洗剔除 ${hotPurged4}` : ''})`);
     if (hot4Changed || FORCE_UPDATE) {
       kvBulkWrites.push({ key: 'hot_cidr4.json', value: JSON.stringify(res4.dict) });
     }
@@ -3244,11 +3246,11 @@ async function main() {
     let baseG48 = raw6?.v48 || {};
     let baseG64 = raw6?.v64 || {};
     let hotPurged48 = 0, hotPurged64 = 0;
-    if (PURGE_EXISTING_POOLS || CIDR_POOL_CF_OFFICIAL_ONLY) {
-      const p48 = purgeHotDict(baseG48, true, PURGE_EXISTING_POOLS, CIDR_POOL_CF_OFFICIAL_ONLY);
+    if (PURGE_EXISTING_POOLS || PURGE_NON_CF_EXISTING) {
+      const p48 = purgeHotDict(baseG48, true, PURGE_EXISTING_POOLS, PURGE_NON_CF_EXISTING);
       baseG48 = p48.dict;
       hotPurged48 = p48.purged;
-      const p64 = purgeHotDict(baseG64, true, PURGE_EXISTING_POOLS, CIDR_POOL_CF_OFFICIAL_ONLY);
+      const p64 = purgeHotDict(baseG64, true, PURGE_EXISTING_POOLS, PURGE_NON_CF_EXISTING);
       baseG64 = p64.dict;
       hotPurged64 = p64.purged;
     }
@@ -3264,12 +3266,12 @@ async function main() {
     writeReleaseAsset('hot_cidr48.txt', Object.keys(r48.dict).join('\n'));
     writeReleaseAsset('hot_cidr64.txt', Object.keys(r64.dict).join('\n'));
 
-    const mergePerm = (existingTxt, incoming, purgeBlacklist = false, purgeNonCf = false) => {
+    const mergePerm = (existingTxt, incoming, purgeBlacklist = false, purgeNonCfExisting = false, filterIncomingCf = false) => {
       const rawLines = (existingTxt || '').split('\n').map(s => s.trim()).filter(Boolean);
       const set = new Set();
       let removed = 0;
       for (const line of rawLines) {
-        if ((purgeBlacklist && isBlacklistedAddrOrCidr(line)) || (purgeNonCf && !isCfOfficialAddrOrCidr(line))) {
+        if ((purgeBlacklist && isBlacklistedAddrOrCidr(line)) || (purgeNonCfExisting && !isCfOfficialAddrOrCidr(line))) {
           removed++;
           continue;
         }
@@ -3278,16 +3280,16 @@ async function main() {
       const beforeAdd = set.size;
       for (const line of incoming) {
         if (set.size >= PERM_MAX_LINES) break;
-        if (line && !isBlacklistedAddrOrCidr(line) && (!purgeNonCf || isCfOfficialAddrOrCidr(line))) set.add(line);
+        if (line && !isBlacklistedAddrOrCidr(line) && (!filterIncomingCf || isCfOfficialAddrOrCidr(line))) set.add(line);
       }
       return { text: [...set].join('\n'), added: set.size - beforeAdd, removed };
     };
 
-    const p4 = mergePerm(perm4Raw, Object.keys(poolCidr4Map), PURGE_EXISTING_POOLS, CIDR_POOL_CF_OFFICIAL_ONLY);
+    const p4 = mergePerm(perm4Raw, Object.keys(poolCidr4Map), PURGE_EXISTING_POOLS, PURGE_NON_CF_EXISTING, CIDR_POOL_CF_OFFICIAL_ONLY);
     if (p4.added > 0 || p4.removed > 0) kvBulkWrites.push({ key: PERM_V4_KEY, value: p4.text });
     writeReleaseAsset('perm4.txt', p4.text);
 
-    const p48 = mergePerm(perm48Raw, Object.keys(poolCidr48Map), PURGE_EXISTING_POOLS, CIDR_POOL_CF_OFFICIAL_ONLY);
+    const p48 = mergePerm(perm48Raw, Object.keys(poolCidr48Map), PURGE_EXISTING_POOLS, PURGE_NON_CF_EXISTING, CIDR_POOL_CF_OFFICIAL_ONLY);
     if (p48.added > 0 || p48.removed > 0) kvBulkWrites.push({ key: PERM_V48_KEY, value: p48.text });
     writeReleaseAsset('perm48.txt', p48.text);
 
@@ -3304,7 +3306,7 @@ async function main() {
       const gName = k.slice(PERM_V64_PREFIX.length, -4);
       const oldTxt = (await kvGetText(k)) || '';
       const inc = groups64.get(gName) || [];
-      const merged = mergePerm(oldTxt, inc, PURGE_EXISTING_POOLS, CIDR_POOL_CF_OFFICIAL_ONLY);
+      const merged = mergePerm(oldTxt, inc, PURGE_EXISTING_POOLS, PURGE_NON_CF_EXISTING, CIDR_POOL_CF_OFFICIAL_ONLY);
       perm64PurgedTotal += merged.removed;
       if (merged.added > 0 || merged.removed > 0) kvBulkWrites.push({ key: k, value: merged.text });
       if (merged.text || merged.removed > 0) {
@@ -3314,7 +3316,7 @@ async function main() {
         allPerm64Chunks.push(merged.text);
       }
     }
-    if (PURGE_EXISTING_POOLS || p4.removed > 0 || p48.removed > 0 || perm64PurgedTotal > 0) {
+    if (PURGE_EXISTING_POOLS || PURGE_NON_CF_EXISTING) {
       console.log(`  🧹 [永续池清洗] perm4 剔除=${p4.removed}, perm48 剔除=${p48.removed}, perm64 剔除=${perm64PurgedTotal}`);
     }
     writeReleaseAsset('perm64.txt', allPerm64Chunks.join('\n'));
