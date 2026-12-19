@@ -15,6 +15,10 @@ on:
         description: "全局黑名单剔除（true: 清洗所有 perm 与 hot 历史池；false: 仅过滤新拉取内容）"
         required: false
         default: "false"
+      purge_non_cf:
+        description: "全局非 CF 段清洗（true: 清洗历史 hot 与 perm 中的非 CF ASN 段；false: 仅过滤新入库段）"
+        required: false
+        default: "false"
   schedule:
     - cron: "15 */3 * * *"
 
@@ -45,6 +49,7 @@ jobs:
           WEBDAV_CONFIG: ${{ secrets.WEBDAV_CONFIG }}
           FORCE_UPDATE: ${{ github.event.inputs.force_update || 'false' }}
           PURGE_EXISTING_POOLS: ${{ github.event.inputs.purge_pools || 'false' }}
+          PURGE_NON_CF_EXISTING: ${{ github.event.inputs.purge_non_cf || 'false' }}
         run: |
           curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github.raw" \
             "https://api.github.com/repos/${GH_REPO}/contents/release.sh?ref=${GH_REF}" -o release.sh
