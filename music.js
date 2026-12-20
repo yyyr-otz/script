@@ -1,7 +1,7 @@
 /*!
  * @name 自用免登录轻量融合源 (6平台)
  * @description 免登录无卡密纯明文聚合源：网易/QQ/酷我/酷狗/咪咕/汽水；去重后端 + 阶梯竞速 + 魔数/试听体积校验 + 跨平台同曲兜底 + 缓存轻验活 + 远端热配置
- * @version v1.1.2
+ * @version v1.2.0
  * @author Custom-Lite
  * @homepage https://github.com/yyyr-otz/script/blob/main/music.js
  * @preserve
@@ -43,7 +43,7 @@ const USER_CONFIG = {
 })(__scope, function () {
   'use strict';
 
-  var VERSION = '1.1.2';
+  var VERSION = '1.2.0';
   var _setTimeout = typeof setTimeout === 'function' ? setTimeout : null;
   var _clearTimeout = typeof clearTimeout === 'function' ? clearTimeout : function () {};
 
@@ -385,6 +385,68 @@ const USER_CONFIG = {
     return result;
   }
 
+  // ==================== 纯 JS MD5（供酷狗 v5 官方签名直连，兼容 QuickJS/移动端） ====================
+  function md5(str) {
+    function cmn(q, a, b, x, s, t) {
+      a = (((a + q) | 0) + ((x + t) | 0)) | 0;
+      return (((a << s) | (a >>> (32 - s))) + b) | 0;
+    }
+    function ff(a, b, c, d, x, s, t) { return cmn((b & c) | ((~b) & d), a, b, x, s, t); }
+    function gg(a, b, c, d, x, s, t) { return cmn((b & d) | (c & (~d)), a, b, x, s, t); }
+    function hh(a, b, c, d, x, s, t) { return cmn(b ^ c ^ d, a, b, x, s, t); }
+    function ii(a, b, c, d, x, s, t) { return cmn(c ^ (b | (~d)), a, b, x, s, t); }
+    function md5blk(s) {
+      var blks = [];
+      for (var i = 0; i < 64; i += 4) {
+        blks[i >> 2] = s.charCodeAt(i) + (s.charCodeAt(i + 1) << 8) + (s.charCodeAt(i + 2) << 16) + (s.charCodeAt(i + 3) << 24);
+      }
+      return blks;
+    }
+    function md5cycle(x, k) {
+      var a = x[0], b = x[1], c = x[2], d = x[3];
+      a = ff(a, b, c, d, k[0], 7, -680876936); d = ff(d, a, b, c, k[1], 12, -389564586); c = ff(c, d, a, b, k[2], 17, 606105819); b = ff(b, c, d, a, k[3], 22, -1044525330);
+      a = ff(a, b, c, d, k[4], 7, -176418897); d = ff(d, a, b, c, k[5], 12, 1200080426); c = ff(c, d, a, b, k[6], 17, -1473231341); b = ff(b, c, d, a, k[7], 22, -45705983);
+      a = ff(a, b, c, d, k[8], 7, 1770035416); d = ff(d, a, b, c, k[9], 12, -1958414417); c = ff(c, d, a, b, k[10], 17, -42063); b = ff(b, c, d, a, k[11], 22, -1990404162);
+      a = ff(a, b, c, d, k[12], 7, 1804603682); d = ff(d, a, b, c, k[13], 12, -40341101); c = ff(c, d, a, b, k[14], 17, -1502002290); b = ff(b, c, d, a, k[15], 22, 1236535329);
+      a = gg(a, b, c, d, k[1], 5, -165796510); d = gg(d, a, b, c, k[6], 9, -1069501632); c = gg(c, d, a, b, k[11], 14, 643717713); b = gg(b, c, d, a, k[0], 20, -373897302);
+      a = gg(a, b, c, d, k[5], 5, -701558691); d = gg(d, a, b, c, k[10], 9, 38016083); c = gg(c, d, a, b, k[15], 14, -660478335); b = gg(b, c, d, a, k[4], 20, -405537848);
+      a = gg(a, b, c, d, k[9], 5, 568446438); d = gg(d, a, b, c, k[14], 9, -1019803690); c = gg(c, d, a, b, k[3], 14, -187363961); b = gg(b, c, d, a, k[8], 20, 1163531501);
+      a = gg(a, b, c, d, k[13], 5, -1444681467); d = gg(d, a, b, c, k[2], 9, -51403784); c = gg(c, d, a, b, k[7], 14, 1735328473); b = gg(b, c, d, a, k[12], 20, -1926607734);
+      a = hh(a, b, c, d, k[5], 4, -378558); d = hh(d, a, b, c, k[8], 11, -2022574463); c = hh(c, d, a, b, k[11], 16, 1839030562); b = hh(b, c, d, a, k[14], 23, -35309556);
+      a = hh(a, b, c, d, k[1], 4, -1530992060); d = hh(d, a, b, c, k[4], 11, 1272893353); c = hh(c, d, a, b, k[7], 16, -155497632); b = hh(b, c, d, a, k[10], 23, -1094730640);
+      a = hh(a, b, c, d, k[13], 4, 681279174); d = hh(d, a, b, c, k[0], 11, -358537222); c = hh(c, d, a, b, k[3], 16, -722521979); b = hh(b, c, d, a, k[6], 23, 76029189);
+      a = hh(a, b, c, d, k[9], 4, -640364487); d = hh(d, a, b, c, k[12], 11, -421815835); c = hh(c, d, a, b, k[15], 16, 530742520); b = hh(b, c, d, a, k[2], 23, -995338651);
+      a = ii(a, b, c, d, k[0], 6, -198630844); d = ii(d, a, b, c, k[7], 10, 1126891415); c = ii(c, d, a, b, k[14], 15, -1416354905); b = ii(b, c, d, a, k[5], 21, -57434055);
+      a = ii(a, b, c, d, k[12], 6, 1700485571); d = ii(d, a, b, c, k[3], 10, -1894986606); c = ii(c, d, a, b, k[10], 15, -1051523); b = ii(b, c, d, a, k[1], 21, -2054922799);
+      a = ii(a, b, c, d, k[8], 6, 1873313359); d = ii(d, a, b, c, k[15], 10, -30611744); c = ii(c, d, a, b, k[6], 15, -1560198380); b = ii(b, c, d, a, k[13], 21, 1309151649);
+      a = ii(a, b, c, d, k[4], 6, -145523070); d = ii(d, a, b, c, k[11], 10, -1120210379); c = ii(c, d, a, b, k[2], 15, 718787259); b = ii(b, c, d, a, k[9], 21, -343485551);
+      x[0] = (a + x[0]) | 0; x[1] = (b + x[1]) | 0; x[2] = (c + x[2]) | 0; x[3] = (d + x[3]) | 0;
+    }
+    var raw = String(str), s = '';
+    for (var u = 0; u < raw.length; u++) {
+      var cp = raw.charCodeAt(u);
+      if (cp < 0x80) s += String.fromCharCode(cp);
+      else if (cp < 0x800) s += String.fromCharCode(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+      else s += String.fromCharCode(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    }
+    var n = s.length, state = [1732584193, -271733879, -1732584194, 271733878], i;
+    for (i = 64; i <= n; i += 64) md5cycle(state, md5blk(s.substring(i - 64, i)));
+    s = s.substring(i - 64);
+    var tail = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for (i = 0; i < s.length; i++) tail[i >> 2] |= s.charCodeAt(i) << ((i % 4) << 3);
+    tail[i >> 2] |= 0x80 << ((i % 4) << 3);
+    if (i > 55) { md5cycle(state, tail); tail = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; }
+    tail[14] = n * 8;
+    md5cycle(state, tail);
+    var hex = '0123456789abcdef', out = '';
+    for (i = 0; i < 4; i++) {
+      for (var j = 0; j < 4; j++) {
+        out += hex.charAt((state[i] >> (j * 8 + 4)) & 0x0f) + hex.charAt((state[i] >> (j * 8)) & 0x0f);
+      }
+    }
+    return out;
+  }
+
   // ==================== 二进制魔数、FLAC 头与 Content-Range 校验 ====================
   function toBytes(input) {
     if (!input) return null;
@@ -441,7 +503,13 @@ const USER_CONFIG = {
   }
 
   function looksLikeTrialUrl(url) {
-    return /(?:freeTrialInfo|\/RS0|trial=1|preview=1)/i.test(url);
+    var u = String(url || '');
+    if (/(?:freeTrialInfo|trial=1|preview=1)/i.test(u)) return true;
+    // QQ 60s 试听片段（RS01/RS02 前缀）
+    if (/\/(?:RS\d{2})[0-9A-Za-z]+\.(?:mp3|flac|m4a|aac)/i.test(u)) return true;
+    // 酷我试听片段（bitrate$1 / bitrate$0）
+    if (/bitrate\$(?:0|1)(?:\b|[^\d])/i.test(u)) return true;
+    return false;
   }
 
   // ==================== 创建解析器实例 ====================
@@ -750,7 +818,7 @@ const USER_CONFIG = {
     var HYW_KEY = '6C1F-53W0-GRKI-EVFG';
     var CYAPI_KEY = '1ffdf5733f5d538760e63d7e46ba17438d9f7b9dfc18c51be1109386fd74c3a1';
     var GD_PARAMS = 'use_xbridge3=true&loader_name=forest&need_sec_link=1&sec_link_scene=im&theme=light';
-    var VKEYS_TX_Q = { '128k': '6', '320k': '8', flac: '10', flac24bit: '11', hires: '11', atmos: '13', atmos_plus: '16', master: '14' };
+    var VKEYS_TX_Q = { '128k': '6', '320k': '8', flac: '10', flac24bit: '11', hires: '11', atmos: '13', atmos_plus: '13', master: '14' };
     var WY_LEVEL_MAP = { '128k': 'standard', '320k': 'exhigh', flac: 'lossless', flac24bit: 'hires', hires: 'hires', atmos: 'jyeffect', master: 'jymaster' };
 
     function isRouteDisabled(routeId) {
@@ -906,12 +974,66 @@ const USER_CONFIG = {
       ],
 
       tx: [
+        {
+          id: 'tx:vkeys_link',
+          getHost: function () { return 'api.vkeys.cn'; },
+          supported: ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master'],
+          run: async function (source, info, quality, signal) {
+            var mid = cleanSongId(source, info, quality);
+            if (!mid) throw new Error('tx:vkeys_link缺少mid');
+            var qMap = {
+              '128k': ['6'],
+              '320k': ['8', '6'],
+              flac: ['10', '8'],
+              flac24bit: ['14', '13', '10'],
+              hires: ['11', '14', '10'],
+              atmos: ['13', '14', '10'],
+              atmos_plus: ['13', '14', '10'],
+              master: ['14', '13', '10'],
+            };
+            var cands = qMap[quality] || ['8', '6'];
+            var ov = (cfg.routeOverrides && cfg.routeOverrides['tx:vkeys_link']) || {};
+            var baseApi = ov.api || 'https://api.vkeys.cn/music/tencent/song/link?mid={id}&quality={quality}';
+            var lastErr = '无可用直链';
+            for (var i = 0; i < cands.length; i++) {
+              if (signal && signal.aborted) throw new Error('aborted');
+              var reqUrl = fillTemplate(baseApi, { id: mid, quality: cands[i] });
+              var resp = await doRequest({
+                url: reqUrl,
+                method: 'GET',
+                timeout: 5000,
+                headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json', Referer: 'https://y.qq.com/' },
+                signal: signal,
+              });
+              var d = safeJsonParse(resp.body);
+              var u = normalizeUrl(d && d.data && d.data.url);
+              if (Number(d && d.code) !== 0 || !u) {
+                lastErr = (d && d.message) || ('q=' + cands[i] + '无数据');
+                continue;
+              }
+              if (d.data && d.data.quality && /消音|伴奏/.test(String(d.data.quality))) {
+                lastErr = '非原曲伴奏';
+                continue;
+              }
+              if (looksLikeTrialUrl(u)) {
+                lastErr = 'RS试听片段';
+                continue;
+              }
+              return u.replace(/^http:\/\//, 'https://');
+            }
+            throw new Error('tx:vkeys_link ' + lastErr);
+          },
+        },
         makeDeclarativeRoute({
           id: 'tx:vkeys',
           api: 'https://api.vkeys.cn/v2/music/tencent/geturl?mid={id}&quality={quality}',
           headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
           quality: VKEYS_TX_Q,
-          urlField: ['data.url', 'url'],
+          parse: function (d) {
+            if (!d || !d.data || !d.data.url) return '';
+            if (d.data.quality && /消音|伴奏/.test(String(d.data.quality))) return '';
+            return String(d.data.url).replace(/^http:\/\//, 'https://');
+          },
         }),
         makeXinghaiRoute('tx:xinghai', 'qq', { '128k': '128k', '320k': '320k', flac: 'flac', hires: 'hires', atmos: 'atmos', atmos_plus: 'atmos_plus', master: 'master' }),
         makeDeclarativeRoute({
@@ -960,6 +1082,13 @@ const USER_CONFIG = {
           quality: { '128k': '128kmp3', '320k': '320kmp3', flac: '2000kflac' },
           urlField: ['data.url', 'url'],
         }),
+        makeDeclarativeRoute({
+          id: 'kw:mobi_jiakong',
+          api: 'https://mobi.kuwo.cn/mobi.s?f=web&rid={id}&br={quality}&source=jiakong&type=convert_url_with_sign&surl=1',
+          headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+          quality: { '128k': '128kmp3', '320k': '320kmp3', flac: '2000kflac' },
+          urlField: ['data.surl', 'data.url', 'url'],
+        }),
         makeXinghaiRoute('kw:xinghai', 'kw', { '128k': '128k', '320k': '320k', flac: 'flac' }),
         makeDeclarativeRoute({
           id: 'kw:haitangw',
@@ -986,6 +1115,68 @@ const USER_CONFIG = {
 
       kg: [
         makeXinghaiRoute('kg:xinghai', 'kg', { '128k': '128k', '320k': '320k', flac: 'flac', hires: 'hires', atmos: 'atmos', master: 'master' }),
+        {
+          id: 'kg:v5_direct',
+          getHost: function () { return 'gateway.kugou.com'; },
+          supported: ['128k', '320k', 'flac', 'hires'],
+          run: async function (source, info, quality, signal) {
+            var hash = cleanSongId(source, info, quality).toLowerCase();
+            if (!hash) throw new Error('kg:v5_direct缺少hash');
+            var qMap = { '128k': '128', '320k': '320', flac: 'flac', hires: 'high' };
+            var mid = randomStr(32);
+            var appid = '1005';
+            var userid = '0';
+            var key = md5(hash + '57ae12eb6890223e355ccfcb74edf70d' + appid + mid + userid);
+            var params = {
+              album_audio_id: String((info && (info.albumAudioId || info.album_audio_id)) || '0'),
+              album_id: String((info && (info.albumId || info.album_id)) || '0'),
+              appid: appid,
+              area_code: '1',
+              auth: '',
+              behavior: 'play',
+              clienttime: String(Math.floor(Date.now() / 1000)),
+              clientver: '12029',
+              dfid: '-',
+              hash: hash,
+              key: key,
+              mid: mid,
+              module: '',
+              mtype: '0',
+              pid: '2',
+              pidversion: '3001',
+              ptype: '0',
+              quality: qMap[quality] || '128',
+              secret: randomStr(32),
+              ssa_flag: 'is_fromtrack',
+              token: '',
+              userid: userid,
+              vipType: '6',
+            };
+            var keys = Object.keys(params).sort();
+            var signStr = keys.map(function (k) { return k + '=' + params[k]; }).join('');
+            var queryStr = keys.map(function (k) { return k + '=' + encodeURIComponent(params[k]); }).join('&');
+            var sig = md5('OIlwieks28dk2k092lksi2UIkp' + signStr + 'OIlwieks28dk2k092lksi2UIkp');
+            var resp = await doRequest({
+              url: 'https://gateway.kugou.com/v5/url?' + queryStr + '&signature=' + sig,
+              method: 'GET',
+              timeout: 4500,
+              headers: {
+                'User-Agent': 'Android800-AndroidPhone-12029-56-0-starlive-ctnet(13)',
+                'KG-THash': '595ff94',
+                'KG-FAKE': userid,
+                'KG-Rec': '1',
+                'KG-RC': '1',
+                'x-router': 'tracker.kugou.com',
+              },
+              signal: signal,
+            });
+            var d = safeJsonParse(resp.body);
+            if (d && Number(d.status) === 1 && Array.isArray(d.url) && d.url[0]) {
+              return String(d.url[0]);
+            }
+            throw new Error('kg:v5_direct无可用直链');
+          },
+        },
         makeDeclarativeRoute({
           id: 'kg:hyw',
           api: 'http://103.79.184.97/api/music/url?source=kg&songId={id}&quality={quality}&key=' + HYW_KEY,
@@ -1236,8 +1427,8 @@ const USER_CONFIG = {
         if (a.hasStats && b.hasStats && a.ewma !== b.ewma) return a.ewma - b.ewma;
         return a.idx - b.idx;
       });
-      var active = decorated.filter(function (x) { return !x.cooling; });
-      return (active.length ? active : decorated).map(function (x) { return x.route; });
+      // 冷却线路排在队尾作为最后兜底，避免仅剩的 1 条免费线路遇到 VIP 曲目时直接放弃
+      return decorated.map(function (x) { return x.route; });
     }
 
     function raceDelayFor(index) {
@@ -1507,6 +1698,8 @@ const USER_CONFIG = {
     PLATFORM_QUALITIES: PLATFORM_QUALITIES,
     createResolver: createResolver,
     sha256: sha256,
+    md5: md5,
+    looksLikeTrialUrl: looksLikeTrialUrl,
     detectAudioMagic: detectAudioMagic,
     parseFlacStreamInfo: parseFlacStreamInfo,
     parseTotalBytes: parseTotalBytes,
