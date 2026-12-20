@@ -1,6 +1,6 @@
 {
-  "version": "1.1.2",
-  "updateLog": "v1.1.2：新增酷狗 60s VIP 试听 M4A（<2.2MB）拦截规则，自动跳过试听片段切换真无损或 320K 完整版",
+  "version": "1.2.0",
+  "updateLog": "v1.2.0：吸收拾光音源核心亮点——新增 QQ 落月新直链(api.vkeys.cn/music/tencent/song/link，110001风控自动换档)、RS01/RS02 与酷我 bitrate$1 试听拦截、酷我 mobi_jiakong 备用线及酷狗 v5 官方签名直连",
   "updateUrl": "https://gh.yyyrspeed.nyc.mn/yyyr/https://raw.githubusercontent.com/yyyr-otz/script/main/music.js",
   "xinghaiHost": "yy.kxwa.top",
   "disabledRoutes": [],
@@ -76,6 +76,12 @@
     },
     "qs:h5": {
       "api": "https://api.qishui.com/luna/h5/track?track_id={id}"
+    },
+    "tx:vkeys_link": {
+      "api": "https://api.vkeys.cn/music/tencent/song/link?mid={id}&quality={quality}"
+    },
+    "kw:mobi_jiakong": {
+      "api": "https://mobi.kuwo.cn/mobi.s?f=web&rid={id}&br={quality}&source=jiakong&type=convert_url_with_sign&surl=1"
     }
   },
   "_allRouteIds": {
@@ -89,6 +95,7 @@
       "wy:outer128"
     ],
     "tx": [
+      "tx:vkeys_link",
       "tx:vkeys",
       "tx:xinghai",
       "tx:haitangw",
@@ -98,6 +105,7 @@
     ],
     "kw": [
       "kw:nmobi",
+      "kw:mobi_jiakong",
       "kw:xinghai",
       "kw:haitangw",
       "kw:nianxin",
@@ -105,6 +113,7 @@
     ],
     "kg": [
       "kg:xinghai",
+      "kg:v5_direct",
       "kg:hyw",
       "kg:haitangw",
       "kg:nianxin",
