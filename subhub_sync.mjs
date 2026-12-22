@@ -3021,12 +3021,14 @@ function buildOutboundPoolSummary(pools = {}) {
 }
 
 function formatOutboundPoolReleaseJson(poolData) {
+  const sources = poolData.sources || (poolData.source ? { sstp: poolData.source } : {});
+  const total = poolData.summary?.total ?? Object.values(poolData.pools || {}).reduce((n, a) => n + (Array.isArray(a) ? a.length : 0), 0);
   const lines = [
     '{',
     `  "version": ${JSON.stringify(poolData.version)},`,
     `  "updated": ${JSON.stringify(poolData.updated)},`,
-    `  "source": ${JSON.stringify(poolData.source)},`,
-    `  "countries": ${JSON.stringify(poolData.countries)},`,
+    `  "sources": ${JSON.stringify(sources)},`,
+    `  "total": ${JSON.stringify(total)},`,
     '  "summary": {'
   ];
   const sumEntries = Object.entries(poolData.summary || {});
