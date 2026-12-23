@@ -2715,6 +2715,16 @@ async function verifyProxyViaIpSb(cand, proto, timeoutMs, torExitSet = null) {
 }
 
 async function runProxiflyProbe(oldPools = {}) {
+  const oldStreakMap = new Map();
+  for (const proto of ['http', 'https', 'socks5', 'socks4']) {
+    const prevList = Array.isArray(oldPools?.[proto]) ? oldPools[proto] : [];
+    for (const n of prevList) {
+      if (n && n.host && n.port) {
+        const s = Number(n.streak);
+        oldStreakMap.set(`${proto}:${n.host}:${n.port}`, Number.isFinite(s) && s >= 1 ? Math.floor(s) : 1);
+      }
+    }
+  }
   const [{ list, rawTotal, socks4Filtered, reprobed }, torExitSet] = await Promise.all([
     fetchProxiflyCandidates(oldPools),
     PROXY_TOR_FILTER ? fetchTorExitSet() : Promise.resolve(new Set())
@@ -2907,9 +2917,13 @@ async function runProxiflyProbe(oldPools = {}) {
     }
   }
 
-  // 全量保留存活节点（仅当显式设置 PROXY_MAX_PER_COUNTRY > 0 时裁剪），并统计 Actions 探测延迟
+  // 累加跨轮次连续存活次数 (streak)，按 streak 降序 + rtt 升序排列（仅当显式设置 PROXY_MAX_PER_COUNTRY > 0 时裁剪）
   for (const proto of ['http', 'https', 'socks5', 'socks4']) {
-    aliveByProto[proto].sort((a, b) => a.rtt - b.rtt);
+    for (const n of aliveByProto[proto]) {
+      const prevStreak = oldStreakMap.get(`${proto}:${n.host}:${n.port}`) || 0;
+      n.streak = Math.min(999, prevStreak + 1);
+    }
+    aliveByProto[proto].sort((a, b) => ((b.streak || 1) - (a.streak || 1)) || (a.rtt - b.rtt));
     if (PROXY_MAX_PER_COUNTRY > 0) {
       const byCc = new Map();
       const capped = [];
@@ -2925,11 +2939,16 @@ async function runProxiflyProbe(oldPools = {}) {
     const arr = aliveByProto[proto];
     statsByProto[proto].kept = arr.length;
     if (arr.length > 0) {
-      const rtts = arr.map(n => n.rtt);
-      const sum = rtts.reduce((a, b) => a + b, 0);
-      statsByProto[proto].minRtt = rtts[0];
+      let minRtt = Infinity, maxRtt = 0, sum = 0;
+      for (const n of arr) {
+        const r = n.rtt || 0;
+        if (r < minRtt) minRtt = r;
+        if (r > maxRtt) maxRtt = r;
+        sum += r;
+      }
+      statsByProto[proto].minRtt = minRtt === Infinity ? 0 : minRtt;
       statsByProto[proto].avgRtt = Math.round(sum / arr.length);
-      statsByProto[proto].maxRtt = rtts[rtts.length - 1];
+      statsByProto[proto].maxRtt = maxRtt;
     }
   }
 
@@ -3409,8 +3428,8 @@ async function main() {
     printProxiflyProbeReport(proxyRes);
     const checkProtoUpdate = (proto, nextArr, oldArr) => {
       if (nextArr.length === 0) return oldArr;
-      const oldSet = new Set(oldArr.map(n => `${n.host}:${n.port}`));
-      const newSet = new Set(nextArr.map(n => `${n.host}:${n.port}`));
+      const oldSet = new Set(oldArr.map(n => `${n.host}:${n.port}:${n.streak || 0}`));
+      const newSet = new Set(nextArr.map(n => `${n.host}:${n.port}:${n.streak || 0}`));
       if (FORCE_UPDATE || sha256([...newSet].sort().join('\n')) !== sha256([...oldSet].sort().join('\n'))) {
         poolDirty = true;
       }
