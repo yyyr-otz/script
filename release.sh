@@ -7,15 +7,9 @@ PLATFORMS=("linux-amd64" "linux-arm64")
 LOCAL_CONFIG="release.json"
 UPDATED_COUNT=0
 MAX_WEBDAV_JOBS=5       # WebDAV 并发传输连接数
+MAX_RULES_JOBS="${MAX_RULES_JOBS:-5}"  # rules 规则文件并发下载上限（防 GitHub/Fastly 503 限流）
 WEBDAV_FAILED=false     # 标记 WebDAV 推送是否有失败项
 WEBDAV_ONLINE=false     # 标记本次启动时 NAS WebDAV 是否可达
-
-# ==================== NAS 拉取与重启策略分类（方便后续增删对齐） ====================
-# 1. 需要 NAS 本地 aria2c 更新文件 + 触发服务重启/重载的任务（同时受 release.json .nginx.services 控制）
-NAS_UPDATE_AND_RESTART_TASKS=("rules" "xray" "mosdns5" "openlist" "argo" "aria2")
-# 2. 仅需 NAS 本地 aria2c 更新二进制文件、不触发服务重启的任务（同时受 release.json .nginx.update_only 控制）
-NAS_UPDATE_ONLY_TASKS=("agent" "dashboard" "alist" "dpanel" "mosdns4")
-# 3. 其余未列出的任务（如 gost、wireproxy、eooce）仅托管在 GitHub Release，直接更新 .version/.sha256，不写 .pending
 
 # 初始化临时状态目录
 mkdir -p dist/linux-amd64 dist/linux-arm64 dist/rules dist/.versions dist/.webdav_reports dist/.sha256_updates dist/.rules_changed
@@ -177,34 +171,12 @@ has_webdav_failure_for() {
   return 1
 }
 
-in_array() {
-  local needle="$1"; shift
-  local item
-  for item in "$@"; do
-    [[ "$item" == "$needle" ]] && return 0
-  done
-  return 1
-}
-
-is_nas_update_and_restart_task() {
-  local t="$1"
-  if [[ -f "$LOCAL_CONFIG" ]] && jq -e --arg t "$t" '(.nginx.services // []) | index($t) != null' "$LOCAL_CONFIG" >/dev/null 2>&1; then
-    [[ "$t" != "arcaea" ]] && return 0
-  fi
-  in_array "$t" "${NAS_UPDATE_AND_RESTART_TASKS[@]}"
-}
-
-is_nas_update_only_task() {
-  local t="$1"
-  if [[ -f "$LOCAL_CONFIG" ]] && jq -e --arg t "$t" '(.nginx.update_only // []) | index($t) != null' "$LOCAL_CONFIG" >/dev/null 2>&1; then
-    return 0
-  fi
-  in_array "$t" "${NAS_UPDATE_ONLY_TASKS[@]}"
-}
-
-# 将任务中的文件排队加入 WebDAV 并发上传池（仅 NAS 需本地拉取的任务跳过 WebDAV 并写入 .pending）
+# 将任务中的文件排队加入 WebDAV 并发上传池（严格按 SHA256 变动推送）
 is_nas_pull_task() {
-  is_nas_update_and_restart_task "$1" || is_nas_update_only_task "$1"
+  case "$1" in
+    rules|xray|mosdns4|mosdns5|alist|openlist|argo|aria2|agent|dashboard|gost|wireproxy|dpanel|eooce) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 queue_task_webdav_uploads() {
@@ -295,12 +267,12 @@ trigger_nginx_restarts() {
     return 0
   fi
 
-  mapfile -t allowed_svcs < <(jq -r '((.nginx.services // []) + (.nginx.update_only // [])) | unique[]? // empty' "$LOCAL_CONFIG" 2>/dev/null)
+  mapfile -t allowed_svcs < <(jq -r '.nginx.services[]? // empty' "$LOCAL_CONFIG" 2>/dev/null)
   if (( ${#allowed_svcs[@]} == 0 )); then
     return 0
   fi
 
-  # 建立“本轮更新 + 历史 .pending 残留 -> 需 NAS 拉取/重启”精准映射
+  # 建立“已成功上传的更新任务 -> 需重启/重载/触发任务”精准映射
   declare -A svcs_to_restart
   svcs_to_restart["__init__"]=1
   unset 'svcs_to_restart["__init__"]'
@@ -310,37 +282,36 @@ trigger_nginx_restarts() {
     local tname
     tname=$(basename "$vf")
 
-    if [[ "$tname" == "arcaea" ]]; then
-      svcs_to_restart["arcaea"]=1
-    elif [[ "$tname" == "rules" ]]; then
-      svcs_to_restart["rules"]=1
-      if compgen -G "dist/.rules_changed/*_list.txt" >/dev/null; then
-        svcs_to_restart["mosdns5"]=1
-      fi
-      if compgen -G "dist/.rules_changed/*.dat" >/dev/null; then
-        svcs_to_restart["xray"]=1
-      fi
-      if [[ -f "dist/.rules_changed/tracker" ]]; then
-        svcs_to_restart["aria2"]=1
-      fi
-    elif is_nas_pull_task "$tname"; then
-      if ! has_webdav_failure_for "$tname" ""; then
-        svcs_to_restart["$tname"]=1
-      fi
-    fi
-  done
-
-  # 历史 .pending 中仍有未核销项时一并补发通知，防止上次 NAS 离线或下载失败后一直卡住
-  mapfile -t pending_keys < <(jq -r '.pending // {} | to_entries[] | select((.value | type == "string" and length > 0) or (.value | type == "array" and length > 0)) | .key' "$LOCAL_CONFIG" 2>/dev/null)
-  for pk in "${pending_keys[@]}"; do
-    [[ -n "$pk" ]] && svcs_to_restart["$pk"]=1
+    case "$tname" in
+      xray|mosdns5|openlist|argo|aria2)
+        # 仅当该任务在 WebDAV 没有失败文件时才触发重启
+        if ! has_webdav_failure_for "$tname" ""; then
+          svcs_to_restart["$tname"]=1
+        fi
+        ;;
+      arcaea)
+        svcs_to_restart["arcaea"]=1
+        ;;
+      rules)
+        svcs_to_restart["rules"]=1
+        if compgen -G "dist/.rules_changed/*_list.txt" >/dev/null; then
+          svcs_to_restart["mosdns5"]=1
+        fi
+        if compgen -G "dist/.rules_changed/*.dat" >/dev/null; then
+          svcs_to_restart["xray"]=1
+        fi
+        if [[ -f "dist/.rules_changed/tracker" ]]; then
+          svcs_to_restart["aria2"]=1
+        fi
+        ;;
+    esac
   done
 
   if (( ${#svcs_to_restart[@]} == 0 )); then
     return 0
   fi
 
-  # 过滤出 release.json 白名单（services + update_only）中允许的项，单次派发
+  # 过滤出 release.json 白名单中允许的服务，并拼接为逗号分隔列表单次派发
   local target_list=()
   for svc in "${!svcs_to_restart[@]}"; do
     for allowed in "${allowed_svcs[@]}"; do
@@ -439,7 +410,7 @@ sync_release_json() {
         continue
       fi
       local tmp
-      tmp=$(jq --arg k "$tname" --arg v "$nver" '.version[$k] = $v | if .pending then .pending |= del(.[$k]) else . end' "$LOCAL_CONFIG")
+      tmp=$(jq --arg k "$tname" --arg v "$nver" '.version[$k] = $v' "$LOCAL_CONFIG")
       echo "$tmp" > "$LOCAL_CONFIG"
       UPDATED_COUNT=$((UPDATED_COUNT + 1))
       committed_items=$((committed_items + 1))
@@ -547,9 +518,9 @@ ALL_TASKS=("${UNVERSIONED_TASKS[@]}" "${VERSIONED_TASKS[@]}")
 gh_curl() {
   local url="$1"
   if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-    curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN}" "$url"
+    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 30 -H "Authorization: Bearer ${GITHUB_TOKEN}" "$url"
   else
-    curl -fsSL "$url"
+    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 30 "$url"
   fi
 }
 
@@ -627,7 +598,7 @@ process_github_release() {
 
       local work_dir="dist/${plat}"
       local url="https://github.com/${repo}/releases/download/${version}/${file}"
-      curl -fsSL --retry 5 --retry-delay 8 --retry-all-errors "$url" -o "${work_dir}/${file}"
+      curl -fsSL --retry 3 "$url" -o "${work_dir}/${file}"
 
       case "$file" in
         *.zip)
@@ -728,7 +699,7 @@ run_task() {
       ;;
 
     rules)
-      echo "==> [rules] 开始全量并发下载规则与数据文件..."
+      echo "==> [rules] 开始受控并发下载规则与数据文件 (并发上限: ${MAX_RULES_JOBS})..."
       declare -A files_to_download=(
         ["ips-v4.txt"]="https://github.com/${GITHUB_REPOSITORY:-$(jq -r '.github_repo // empty' "$LOCAL_CONFIG" 2>/dev/null)}/releases/download/subhub-data/perm4.txt"
         ["ips-v6.txt"]="https://github.com/${GITHUB_REPOSITORY:-$(jq -r '.github_repo // empty' "$LOCAL_CONFIG" 2>/dev/null)}/releases/download/subhub-data/perm64.txt"
@@ -757,17 +728,61 @@ run_task() {
         ["trackers.txt"]="https://tracker.adysec.com/trackers_best.txt"
       )
 
+      # 优先复用阶段 0 本地刚生成的 SubHub 永续池文件，避免刚上传 Release 又立刻回拉
+      declare -A local_subhub_map=(
+        ["ips-v4.txt"]="dist/subhub/perm4.txt"
+        ["ips-v6.txt"]="dist/subhub/perm64.txt"
+      )
+
       local pids=()
       for fname in "${!files_to_download[@]}"; do
+        local local_src="${local_subhub_map[$fname]:-}"
+        if [[ -n "$local_src" && -s "$local_src" ]]; then
+          cp -f "$local_src" "dist/rules/$fname"
+          echo "==> [rules 本地复用] ${fname} <- ${local_src}"
+          continue
+        fi
+
         local url="${files_to_download[$fname]}"
+        while (( $(jobs -r -p | wc -l) >= MAX_RULES_JOBS )); do
+          sleep 0.1
+        done
+
         (
-          curl -fsSL --retry 3 "$url" -o "dist/rules/$fname"
+          # 轻微随机错峰（0.0~0.5s），避免同毫秒并发撞击 Fastly/GitHub 限流
+          sleep "0.$((RANDOM % 6))"
+          local attempt=1
+          local max_attempts=3
+          local rc=0
+          while (( attempt <= max_attempts )); do
+            if curl -fsSL --retry 4 --retry-delay 2 --retry-max-time 60 --connect-timeout 15 --max-time 60 "$url" -o "dist/rules/$fname"; then
+              exit 0
+            else
+              rc=$?
+            fi
+            rm -f "dist/rules/$fname"
+            if (( attempt < max_attempts )); then
+              local backoff=$(( attempt * 3 + (RANDOM % 4) ))
+              echo "⚠️ [rules 重试 ${attempt}/${max_attempts}] ${fname} 下载失败 (exit ${rc})，${backoff}s 后重试..." >&2
+              sleep "$backoff"
+            fi
+            (( attempt++ ))
+          done
+          echo "❌ [rules 下载失败] ${fname} <- ${url} (curl exit ${rc})" >&2
+          exit "$rc"
         ) &
         pids+=($!)
       done
+
+      local rules_dl_failed=0
       for pid in "${pids[@]}"; do
-        wait "$pid"
+        if ! wait "$pid"; then
+          rules_dl_failed=1
+        fi
       done
+      if (( rules_dl_failed != 0 )); then
+        return 1
+      fi
 
       # 清洗 trackers.txt 并生成单行英文逗号分隔的 tracker 文件（供 WebDAV 推送至 aria2）
       if [[ -s "dist/rules/trackers.txt" ]]; then
@@ -828,7 +843,7 @@ run_task() {
       for plat in "${PLATFORMS[@]}"; do
         (
           local file="dashboard-${plat}.zip"
-          curl -fsSL --retry 5 --retry-delay 8 --retry-all-errors "https://github.com/nezhahq/nezha/releases/download/${ver}/${file}" -o "dist/${plat}/${file}"
+          curl -fsSL --retry 3 "https://github.com/nezhahq/nezha/releases/download/${ver}/${file}" -o "dist/${plat}/${file}"
           unzip -qo -j "dist/${plat}/${file}" "dashboard-${plat}" -d "dist/${plat}"
           mv -f "dist/${plat}/dashboard-${plat}" "dist/${plat}/dashboard"
           chmod +x "dist/${plat}/dashboard"
